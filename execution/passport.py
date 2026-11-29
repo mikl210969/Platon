@@ -2,8 +2,8 @@
 Паспорт сделки V2. Хранит полную историю торговой операции.
 Чистая схема: план / исполнение / риск / PnL / выход + таймлайн.
 Мусорные поля архива удалены. Статусы канонические (см. passport_manager.py).
-V3: восстановлены timeline/add_event/sizing_info/PnL-поля + добавлены to_dict/from_dict,
-    R:R метрики и информация о зоне.
+V3: восстановлены timeline/add_event/add_order_record/sizing_info/PnL-поля +
+    добавлены to_dict/from_dict, R:R метрики и информация о зоне.
 """
 import uuid
 from dataclasses import dataclass, field, asdict
@@ -142,6 +142,22 @@ class TradePassport:
             "details": details,
             "source": source,
         })
+        self.updated_at = datetime.now(timezone.utc)
+
+    def add_order_record(self, order_id: str, order_type: str, status: str,
+                         price: float, qty: float, client_order_id: Optional[str] = None):
+        """Добавляет запись об ордере в историю паспорта."""
+        record = {
+            "order_id": order_id,
+            "type": order_type,
+            "status": status,
+            "price": price,
+            "qty": qty,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        if client_order_id is not None:
+            record["client_order_id"] = client_order_id
+        self.orders.append(record)
         self.updated_at = datetime.now(timezone.utc)
 
     # === Сериализация ===
