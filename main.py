@@ -3,6 +3,7 @@ PLATO V2 — Точка входа. Фаза 2: сбор рыночных дан
 V2: добавлен Reconciliation Engine (сверка биржа<->паспорт) и канонические статусы.
 ✅ МУЛЬТИВАЛЮТНОСТЬ: Поддержка списка символов из конфига.
 ✅ V3: ОЧИЩЕНО. Оставлена только стратегия GoldenBounce.
+✅ V3.1: ЗАГРУЗКА ПАСПОРТОВ ПРИ СТАРТЕ (recovery после рестарта).
 """
 import json 
 import asyncio
@@ -23,6 +24,7 @@ from execution.order_manager import OrderManager
 from execution.position_monitor import PositionMonitor
 from execution.passport_storage import PassportStorage
 from execution.recon_engine import ReconciliationEngine  # V2
+from execution.passport_manager import is_terminal  # ✅ для фильтрации паспортов при загрузке
 
 from datetime import datetime
 from execution.passport import TradePassport, SignalSource
@@ -49,7 +51,7 @@ async def signal_generator(rest, om, monitor, storage, interval_seconds: int = 1
         current_price = float(ticker['list'][0]['lastPrice'])
 
         passport = TradePassport(
-            signal_id=f"SIGNAL_{trade_counter:03d}", strategy="GoldenBounce", # Обновлено
+            signal_id=f"SIGNAL_{trade_counter:03d}", strategy="GoldenBounce",
             signal_source=SignalSource.TEST, symbol="SOLUSDT", side=current_side,
             planned_size=7.0, position_size=7.0, entry_price=current_price,
             tp1_price=current_price * 1.005 if current_side == "LONG" else current_price * 0.995,
@@ -143,6 +145,22 @@ async def main():
     # ✅ ОБЩИЙ ORDER MANAGER И MONITOR
     om = OrderManager(rest, category="linear", event_bus=bus)
     monitor = PositionMonitor(config, bus, om, storage)
+
+    # ✅ V3.1: ЗАГРУЗКА АКТИВНЫХ ПАСПОРТОВ ПРИ СТАРТЕ (recovery после рестарта)
+    try:
+        loaded_passports = storage.load_all()
+        recovered = 0
+        for passport in loaded_passports:
+            if not is_terminal(passport.status):
+                monitor.active_passports[passport.passport_id] = passport
+                monitor._get_manager(passport)
+                recovered += 1
+                logger.info(f"📂 Подхвачен активный паспорт: {passport.passport_id} "
+                            f"[{passport.symbol} {passport.side} @ {passport.entry_price}] "
+                            f"status={passport.status} SL={passport.sl_price} TP1={passport.tp1_price} TP2={passport.tp2_price}")
+        logger.info(f"📦 Recovery: загружено {len(loaded_passports)} паспортов, активных подхвачено: {recovered}")
+    except Exception as e:
+        logger.error(f"❌ Ошибка загрузки паспортов при старте: {e}", exc_info=True)
 
     # ✅ МУЛЬТИВАЛЮТНОСТЬ: Получаем список активных символов
     symbols = config.get("trading.symbols", ["SOLUSDT"])

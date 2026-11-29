@@ -1,6 +1,7 @@
 """
 Хранилище паспортов сделок. Сохраняет их в формате JSON.
 V2: Один файл на паспорт (перезаписывается при каждом обновлении).
+V3: Добавлен метод load_all() для загрузки паспортов при старте.
 """
 import json
 import logging
@@ -16,7 +17,6 @@ class PassportStorage:
         logger.info(f"💾 Хранилище паспортов инициализировано: {self.storage_dir.absolute()}")
 
     def save(self, passport: TradePassport):
-        # ✅ ИСПРАВЛЕНО: Убрали статус из имени файла. Теперь файл один на сделку.
         filename = f"{passport.passport_id}_{passport.symbol}.json"
         file_path = self.storage_dir / filename
         
@@ -24,7 +24,29 @@ class PassportStorage:
             data = passport.to_dict()
             with open(file_path, 'w', encoding='utf-8') as f:
                 json.dump(data, f, indent=2, ensure_ascii=False)
-            # Логируем только при смене статуса или первом сохранении, чтобы не спамить
-            # logger.debug(f"💾 Паспорт обновлен: {file_path.name} (status={passport.status})")
         except Exception as e:
             logger.error(f"❌ Ошибка сохранения паспорта {passport.passport_id}: {e}")
+
+    def load_all(self) -> list:
+        """Загружает все паспорта из папки хранения."""
+        passports = []
+        
+        try:
+            for file_path in self.storage_dir.glob("*.json"):
+                try:
+                    with open(file_path, 'r', encoding='utf-8') as f:
+                        data = json.load(f)
+                    
+                    passport = TradePassport.from_dict(data)
+                    passports.append(passport)
+                    logger.debug(f"📂 Загружен паспорт: {file_path.name} (status={passport.status})")
+                    
+                except Exception as e:
+                    logger.error(f"❌ Ошибка загрузки паспорта {file_path.name}: {e}")
+            
+            logger.info(f"📦 Загружено паспортов из хранилища: {len(passports)}")
+            
+        except Exception as e:
+            logger.error(f"❌ Ошибка чтения папки паспортов: {e}")
+        
+        return passports

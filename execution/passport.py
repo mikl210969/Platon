@@ -2,9 +2,11 @@
 Паспорт сделки V2. Хранит полную историю торговой операции.
 Чистая схема: план / исполнение / риск / PnL / выход + таймлайн.
 Мусорные поля архива удалены. Статусы канонические (см. passport_manager.py).
+V3: восстановлены timeline/add_event/sizing_info/PnL-поля + добавлены to_dict/from_dict,
+    R:R метрики и информация о зоне.
 """
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, asdict
 from typing import Optional, List, Dict, Any
 from datetime import datetime, timezone
 from enum import Enum
@@ -102,6 +104,9 @@ class TradePassport:
     # === История ордеров ===
     orders: List[Dict[str, Any]] = field(default_factory=list)
 
+    # === Таймлайн событий ===
+    timeline: List[Dict[str, Any]] = field(default_factory=list)
+
     # === Временные метки ===
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     updated_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
@@ -110,3 +115,67 @@ class TradePassport:
     # === Состояние (канонические статусы passport_manager) ===
     status: str = "IDLE"
     exit_reason: str = ""
+    cancel_source: Optional[str] = None
+
+    # === PnL и выход ===
+    exit_price: float = 0.0
+    gross_pnl: float = 0.0
+    commission: float = 0.0
+    realized_pnl: float = 0.0
+    tp1_pnl: float = 0.0
+    tp2_pnl: float = 0.0
+    sl_pnl: float = 0.0
+
+    # === Sizing (для отчётов) ===
+    sizing_info: Dict[str, Any] = field(default_factory=lambda: dict(DEFAULT_SIZING_INFO))
+
+    # === Флаги закрытия ===
+    is_closing: bool = False
+    closing_source: str = ""
+
+    # === Методы ===
+    def add_event(self, event: str, details: str, source: str = "SYSTEM"):
+        """Добавляет событие в таймлайн паспорта."""
+        self.timeline.append({
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "event": event,
+            "details": details,
+            "source": source,
+        })
+        self.updated_at = datetime.now(timezone.utc)
+
+    # === Сериализация ===
+    def to_dict(self) -> dict:
+        """Сериализация паспорта в JSON-совместимый dict."""
+        data = asdict(self)
+        # datetime не сериализуется в JSON — конвертируем в ISO
+        for key in ("created_at", "updated_at", "closed_at"):
+            if isinstance(data.get(key), datetime):
+                data[key] = data[key].isoformat()
+        # Enum конвертируем в значение
+        if isinstance(data.get("signal_source"), SignalSource):
+            data["signal_source"] = data["signal_source"].value
+        return data
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "TradePassport":
+        """Десериализация паспорта из dict."""
+        data = dict(data)  # не мутируем вход
+        # Конвертируем ISO-строки обратно в datetime
+        for key in ("created_at", "updated_at", "closed_at"):
+            val = data.get(key)
+            if isinstance(val, str):
+                try:
+                    data[key] = datetime.fromisoformat(val)
+                except ValueError:
+                    pass
+        # SignalSource — Enum, конвертируем строку
+        ss = data.get("signal_source")
+        if isinstance(ss, str):
+            try:
+                data["signal_source"] = SignalSource(ss)
+            except ValueError:
+                data["signal_source"] = SignalSource.TEST
+        # Передаём только поля, которые есть в dataclass (обратная совместимость)
+        valid_fields = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
+        return cls(**valid_fields)
