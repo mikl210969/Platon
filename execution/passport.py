@@ -2,8 +2,8 @@
 Паспорт сделки V2. Хранит полную историю торговой операции.
 Чистая схема: план / исполнение / риск / PnL / выход + таймлайн.
 Мусорные поля архива удалены. Статусы канонические (см. passport_manager.py).
-V3: восстановлены timeline/add_event/add_order_record/sizing_info/PnL-поля +
-    добавлены to_dict/from_dict, R:R метрики и информация о зоне.
+V3: восстановлены все методы (add_event, add_order_record, to_dict, from_dict,
+    calculate_commission, calculate_leg_pnl) + добавлены R:R метрики и зона.
 """
 import uuid
 from dataclasses import dataclass, field, asdict
@@ -65,7 +65,7 @@ class TradePassport:
     signal_id: Optional[str] = None
     strategy: str = "AdaptiveZoneV1"
     signal_source: SignalSource = SignalSource.TEST
-    client_order_id: Optional[str] = None  # V2: ключ сопоставления UDS<->REST
+    client_order_id: Optional[str] = None
 
     # === Инструмент и направление ===
     symbol: str = "SOLUSDT"
@@ -78,11 +78,11 @@ class TradePassport:
     tp2_price: float = 0.0
     be_price: Optional[float] = None
 
-    # ✅ R:R метрики (заполняются при создании паспорта)
-    rr_tp1: Optional[float] = None   # (TP1 - entry) / (entry - SL)
-    rr_tp2: Optional[float] = None   # (TP2 - entry) / (entry - SL)  ← основной
+    # ✅ R:R метрики
+    rr_tp1: Optional[float] = None
+    rr_tp2: Optional[float] = None
 
-    # ✅ Информация о зоне (для анализа и отладки)
+    # ✅ Информация о зоне
     zone_price: Optional[float] = None
     zone_side: Optional[str] = None
     zone_volume: Optional[float] = None
@@ -93,13 +93,16 @@ class TradePassport:
     planned_size: float = 0.0
     position_size: float = 0.0
     filled_qty: float = 0.0
-    fill_price: float = 0.0          # V2: каноническая цена входа (факт)
-    exchange_verified: bool = False  # V2: исполнение подтверждено биржей
+    fill_price: float = 0.0
+    exchange_verified: bool = False
 
-    # === Прозрачный риск (V2, баг 1 архива) ===
-    target_risk_usdt: float = 30.0   # сколько хотели рискнуть
-    actual_risk_usdt: float = 0.0    # сколько рискнули реально
-    cap_applied: bool = False        # был ли объём обрезан потолком
+    # === Прозрачный риск ===
+    target_risk_usdt: float = 30.0
+    actual_risk_usdt: float = 0.0
+    cap_applied: bool = False
+
+    # === Комиссия ===
+    fee_rate: float = 0.0004  # 0.04% — стандарт Bybit
 
     # === История ордеров ===
     orders: List[Dict[str, Any]] = field(default_factory=list)
@@ -112,7 +115,7 @@ class TradePassport:
     updated_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     closed_at: Optional[datetime] = None
 
-    # === Состояние (канонические статусы passport_manager) ===
+    # === Состояние ===
     status: str = "IDLE"
     exit_reason: str = ""
     cancel_source: Optional[str] = None
@@ -126,7 +129,7 @@ class TradePassport:
     tp2_pnl: float = 0.0
     sl_pnl: float = 0.0
 
-    # === Sizing (для отчётов) ===
+    # === Sizing ===
     sizing_info: Dict[str, Any] = field(default_factory=lambda: dict(DEFAULT_SIZING_INFO))
 
     # === Флаги закрытия ===
@@ -160,15 +163,24 @@ class TradePassport:
         self.orders.append(record)
         self.updated_at = datetime.now(timezone.utc)
 
+    def calculate_commission(self, price: float, qty: float) -> float:
+        """Считает комиссию по сделке (entry или exit)."""
+        return price * qty * self.fee_rate
+
+    def calculate_leg_pnl(self, exit_price: float, qty: float) -> float:
+        """Считает PnL для одной ноги (части позиции)."""
+        if self.side == "LONG":
+            return (exit_price - self.entry_price) * qty
+        else:
+            return (self.entry_price - exit_price) * qty
+
     # === Сериализация ===
     def to_dict(self) -> dict:
         """Сериализация паспорта в JSON-совместимый dict."""
         data = asdict(self)
-        # datetime не сериализуется в JSON — конвертируем в ISO
         for key in ("created_at", "updated_at", "closed_at"):
             if isinstance(data.get(key), datetime):
                 data[key] = data[key].isoformat()
-        # Enum конвертируем в значение
         if isinstance(data.get("signal_source"), SignalSource):
             data["signal_source"] = data["signal_source"].value
         return data
@@ -176,8 +188,7 @@ class TradePassport:
     @classmethod
     def from_dict(cls, data: dict) -> "TradePassport":
         """Десериализация паспорта из dict."""
-        data = dict(data)  # не мутируем вход
-        # Конвертируем ISO-строки обратно в datetime
+        data = dict(data)
         for key in ("created_at", "updated_at", "closed_at"):
             val = data.get(key)
             if isinstance(val, str):
@@ -185,13 +196,11 @@ class TradePassport:
                     data[key] = datetime.fromisoformat(val)
                 except ValueError:
                     pass
-        # SignalSource — Enum, конвертируем строку
         ss = data.get("signal_source")
         if isinstance(ss, str):
             try:
                 data["signal_source"] = SignalSource(ss)
             except ValueError:
                 data["signal_source"] = SignalSource.TEST
-        # Передаём только поля, которые есть в dataclass (обратная совместимость)
         valid_fields = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
         return cls(**valid_fields)

@@ -198,27 +198,67 @@ class PositionMonitor:
                         continue
                     
                     if current_state in ("POSITION_OPEN", "TP1_PARTIAL_CLOSE"):
-                        # КРИТИЧЕСКОЕ ИСПРАВЛЕНИЕ: Ставим флаг ДО закрытия
+                        # ✅ ИСПРАВЛЕНО: Находим exit_price из исполненных ордеров
+                        exit_price = 0.0
+                        exit_reason = "UNKNOWN"
+                        exit_qty = passport.position_size
+                        
+                        # Ищем последний исполненный ордер (SL, TP1, TP2)
+                        for order in reversed(passport.orders):
+                            if order.get("status") == "Filled" and order.get("type") in ("STOP_SL", "STOP_SL_BE", "STOP_SL_PROTECT", "LIMIT_TP1", "LIMIT_TP2"):
+                                exit_price = float(order.get("price", 0))
+                                order_type = order.get("type", "")
+                                if "TP1" in order_type:
+                                    exit_reason = "TP1"
+                                elif "TP2" in order_type:
+                                    exit_reason = "TP2"
+                                elif "SL" in order_type:
+                                    exit_reason = "SL"
+                                exit_qty = float(order.get("qty", exit_qty))
+                                break
+                        
+                        # Если не нашли исполненный ордер — используем SL как fallback
+                        if exit_price == 0.0:
+                            exit_price = passport.sl_price
+                            exit_reason = "SL"
+                            logger.warning(f"⚠️ [{passport.passport_id}] Не найден исполненный ордер, используем SL={exit_price}")
+                        
+                        # ✅ ИСПРАВЛЕНО: Считаем PnL
                         passport.is_closing = True
                         passport.closing_source = "UDS"
                         
                         await self.om.cancel_all_protective_orders(passport)
+                        
+                        # Считаем PnL для оставшегося количества
+                        if exit_qty > 0:
+                            leg_pnl = passport.calculate_leg_pnl(exit_price, exit_qty)
+                            if exit_reason == "TP1":
+                                passport.tp1_pnl = leg_pnl
+                            elif exit_reason == "TP2":
+                                passport.tp2_pnl = leg_pnl
+                            else:
+                                passport.sl_pnl = leg_pnl
+                        
+                        passport.exit_reason = exit_reason
+                        passport.exit_price = exit_price
+                        passport.gross_pnl = passport.tp1_pnl + passport.tp2_pnl + passport.sl_pnl
+                        passport.realized_pnl = passport.gross_pnl - passport.commission
+                        
                         passport.add_event("EXCHANGE: POSITION_CLOSED",
-                                           "Позиция закрыта биржей (size=0). Защитные ордера очищены.",
+                                           f"Позиция закрыта биржей (size=0). Exit: {exit_price}, Reason: {exit_reason}, PnL: {passport.realized_pnl:.2f}",
                                            source="UDS")
                         
                         if not self._safe_transition(passport, "CLOSED",
-                                                     reason="position size=0", source="UDS"):
+                                                     reason=f"position size=0, exit={exit_reason}", source="UDS"):
                             passport.status = "CLOSED"
                             passport.closed_at = datetime.now(timezone.utc)
                         if not passport.closed_at:
                             passport.closed_at = datetime.now(timezone.utc)
                             
-                        logger.info(f"🏁 [{passport.passport_id}] Позиция закрыта биржей → CLOSED")
+                        logger.info(f"🏁 [{passport.passport_id}] Позиция закрыта биржей → CLOSED. Exit: {exit_price}, PnL: {passport.realized_pnl:.2f}")
                         self.storage.save(passport)
                         self.active_passports.pop(passport.passport_id, None)
                         self.managers.pop(passport.passport_id, None)
-                # ✅ ИСПРАВЛЕНО: Убран 'break', чтобы обработать закрытие позиций по всем символам в пакете
 
     async def _on_order_update(self, data: list):
         for order_info in data:
