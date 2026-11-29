@@ -2,6 +2,7 @@
 Хранилище паспортов сделок. Сохраняет их в формате JSON.
 V2: Один файл на паспорт (перезаписывается при каждом обновлении).
 V3: Добавлен метод load_all() для загрузки паспортов при старте.
+V3.1: Исправлен BOM-баг (utf-8-sig вместо utf-8).
 """
 import json
 import logging
@@ -34,7 +35,8 @@ class PassportStorage:
         try:
             for file_path in self.storage_dir.glob("*.json"):
                 try:
-                    with open(file_path, 'r', encoding='utf-8') as f:
+                    # ✅ ИСПРАВЛЕНО: utf-8-sig читает BOM, если он есть, и игнорирует его
+                    with open(file_path, 'r', encoding='utf-8-sig') as f:
                         data = json.load(f)
                     
                     passport = TradePassport.from_dict(data)
