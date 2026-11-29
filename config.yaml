@@ -1,6 +1,6 @@
 # Конфигурация платформы PLATO V2
 # Версия: Golden Bounce & Retest (v3.4 Cluster SL + Aggressive Entry)
-# Обновлено: пороги стен по бэктесту + entry_offset_ticks=6
+# Обновлено: пороги стен по бэктесту + entry_offset_ticks=6 + оживлён max_distance_atr_mult
 
 bybit:
   use_testnet: false
@@ -55,7 +55,8 @@ trading:
     buffer_atr_mult: 0.1
     buffer_min_ticks: 3
     buffer_cold_start_ticks: 5
-    max_distance_atr_mult: 2.0
+    max_distance_atr_mult: 3.0  # ✅ ОЖИВЛЁН: было 2.0, стало 3.0 (GoldenBounce: кластер в 2-3 ATR)
+    max_cluster_distance_pct: 0.02  # ✅ страховочный кап при всплеске ATR
     use_hvn_validation: true
     hvn_max_age_sec: 1800
     hvn_match_tolerance_ticks: 10
@@ -128,31 +129,31 @@ trading:
 instruments:
   SOLUSDT:
     enabled: true
-    min_wall_value_usd: 30000    # было 150000 (P90=22699, P95=42293)
+    min_wall_value_usd: 30000
     min_cluster_volume_usd: 15000
   BTCUSDT:
     enabled: true
-    min_wall_value_usd: 100000   # было 150000 (P90=93404, P95=123753)
+    min_wall_value_usd: 100000
     min_cluster_volume_usd: 50000
   XRPUSDT:
     enabled: true
-    min_wall_value_usd: 10000    # было 40000 (P90=6988, P95=10254)
+    min_wall_value_usd: 10000
     min_cluster_volume_usd: 5000
   BNBUSDT:
     enabled: true
-    min_wall_value_usd: 3000     # было 100000 (P90=1064, P95=1791)
+    min_wall_value_usd: 3000
     min_cluster_volume_usd: 1500
   AVAXUSDT:
     enabled: true
-    min_wall_value_usd: 1500     # было 70000 (P90=369, P95=740)
+    min_wall_value_usd: 1500
     min_cluster_volume_usd: 800
   ETHUSDT:
     enabled: true
-    min_wall_value_usd: 25000    # НОВЫЙ (P90=17080, P95=24234)
+    min_wall_value_usd: 25000
     min_cluster_volume_usd: 12000
   LINKUSDT:
     enabled: true
-    min_wall_value_usd: 1500     # НОВЫЙ (P90=494, P95=997)
+    min_wall_value_usd: 1500
     min_cluster_volume_usd: 800
 
 self_test:

@@ -254,6 +254,11 @@ class GBZone:
         max_liquid_volume_pct = cfg.get("max_liquid_volume_pct", 0.10)
         min_cluster_volume_usd = cfg.get("min_cluster_volume_usd", 20000)
 
+        # ✅ ШАГ 2: параметры окна сканирования (ATR + процентный кап, берётся min)
+        max_distance_atr_mult = cfg.get("max_distance_atr_mult", 3.0)
+        max_distance_pct = cfg.get("max_cluster_distance_pct", 0.02)
+        atr = cfg.get("atr")
+
         data = self.orderbook_snapshot.get("data", {})
         # Маппинг ключей стакана Bybit: 'ask' -> 'a', 'bid' -> 'b'
         side_key_raw = scan_side if scan_side else self.side
@@ -269,7 +274,7 @@ class GBZone:
 
         parsed_levels = [(float(p), float(v)) for p, v in levels]
 
-        # Определяем стартовый индекс
+        # Определяем стартовый индекс и цену отсчёта
         effective_start = start_price if start_price is not None else self.price
         start_idx = 0
 
@@ -286,6 +291,15 @@ class GBZone:
                     start_idx = i
                     break
 
+        # ✅ Расчёт окна сканирования: min(atr * mult, price * pct)
+        if atr and atr > 0:
+            max_distance = min(atr * max_distance_atr_mult, effective_start * max_distance_pct)
+        else:
+            max_distance = effective_start * max_distance_pct
+        logger.info(f"📏 [{self.symbol}] scan window: {max_distance:.4f} "
+                    f"(atr×{max_distance_atr_mult}={atr * max_distance_atr_mult if atr else 'N/A'}, "
+                    f"pct×{max_distance_pct}={effective_start * max_distance_pct:.4f})")
+
         cluster_volume_usd = 0.0
         prev_volumes = []
 
@@ -297,6 +311,13 @@ class GBZone:
         for i in range(start_idx, len(parsed_levels)):
             price, vol = parsed_levels[i]
             vol_usd = vol * price
+
+            # ✅ ШАГ 3: обрыв цикла при выходе за окно сканирования
+            if abs(price - effective_start) > max_distance:
+                logger.info(f"⚠️ [{self.symbol}] cluster_not_found_in_window: "
+                            f"прошли {max_distance:.4f} от {effective_start:.4f}, "
+                            f"cluster_vol=${cluster_volume_usd:.0f}, уровней просканировано: {i - start_idx}")
+                return None  # → fallback на swing в вызывающем коде
 
             if not is_liquid_zone:
                 cluster_volume_usd += vol_usd
@@ -336,14 +357,8 @@ class GBZone:
                         logger.info(f"⚠️ [{self.symbol}] Cluster invalid (vol=${cluster_volume_usd:.0f} < ${min_cluster_volume_usd})")
                         return None
 
-                if i == len(parsed_levels) - 1:
-                    if cluster_volume_usd >= min_cluster_volume_usd:
-                        logger.info(f"🔍 [{self.symbol}] Cluster boundary at end of book: {price:.4f}")
-                        return price
-                    else:
-                        return None
-
-        logger.info(f"⚠️ [{self.symbol}] find_cluster_boundary вернул None: просканировано {len(parsed_levels)} уровней, cluster_vol=${cluster_volume_usd:.0f}")
+        # ✅ Блок "конец книги" УДАЛЁН — если дошли сюда без квалификации, возвращаем None
+        logger.info(f"⚠️ [{self.symbol}] find_cluster_boundary вернул None: просканировано {len(parsed_levels) - start_idx} уровней в окне, cluster_vol=${cluster_volume_usd:.0f}")
         return None
 
     def _check_opposite_cluster(self, entry_price: float, tp1: float, tp2: float,

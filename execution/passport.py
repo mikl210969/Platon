@@ -76,6 +76,17 @@ class TradePassport:
     tp2_price: float = 0.0
     be_price: Optional[float] = None
 
+    # ✅ R:R метрики (заполняются при создании паспорта)
+    rr_tp1: Optional[float] = None   # (TP1 - entry) / (entry - SL)
+    rr_tp2: Optional[float] = None   # (TP2 - entry) / (entry - SL)  ← основной
+
+    # ✅ Информация о зоне (для анализа и отладки)
+    zone_price: Optional[float] = None
+    zone_side: Optional[str] = None
+    zone_volume: Optional[float] = None
+    zone_atr: Optional[float] = None
+    zone_created_at: Optional[str] = None
+
     # === Исполнение ===
     planned_size: float = 0.0
     position_size: float = 0.0
@@ -99,125 +110,3 @@ class TradePassport:
     # === Состояние (канонические статусы passport_manager) ===
     status: str = "IDLE"
     exit_reason: str = ""
-    cancel_source: Optional[str] = None   # SELF_TIMER / SELF_ZONE_INVALIDATION / EXCHANGE / USER
-    exit_price: float = 0.0
-
-    # === P&L (только два канонических поля прибыли) ===
-    gross_pnl: float = 0.0
-    commission: float = 0.0
-    realized_pnl: float = 0.0
-    tp1_pnl: float = 0.0
-    tp2_pnl: float = 0.0
-    sl_pnl: float = 0.0
-
-    # === Контекст sizing (обратная совместимость) ===
-    sizing_info: Dict[str, Any] = field(default_factory=lambda: dict(DEFAULT_SIZING_INFO))
-
-    # === Чёрный ящик ===
-    timeline: List[Dict[str, Any]] = field(default_factory=list)
-
-    # Защита от гонок состояний между UDS и RECON
-    is_closing: bool = False
-    closing_source: str = ""  # "UDS", "MANUAL", "RECON_TIMEOUT"
-
-    # ------------------------------------------------------------
-    # Расчёты
-    # ------------------------------------------------------------
-    def calculate_pnl(self, exit_price: float, qty: float) -> float:
-        if self.side.upper() == "LONG":
-            return (exit_price - self.entry_price) * qty
-        else:
-            return (self.entry_price - exit_price) * qty
-
-    def calculate_leg_pnl(self, exit_price: float, closed_qty: float) -> float:
-        """PnL одного плеча строго от закрытого объёма этого плеча."""
-        if self.side.upper() == "LONG":
-            return (exit_price - self.entry_price) * closed_qty
-        else:
-            return (self.entry_price - exit_price) * closed_qty
-
-    def calculate_commission(self, price: float, qty: float, fee_rate: float = 0.00055) -> float:
-        """Комиссия (0.055% для Bybit Demo)."""
-        return price * qty * fee_rate
-
-    # ------------------------------------------------------------
-    # Таймлайн и ордера
-    # ------------------------------------------------------------
-    def add_event(self, event: str, details: str, source: str = "SYSTEM"):
-        self.timeline.append({
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "event": event,
-            "details": details,
-            "source": source,
-        })
-        self.updated_at = datetime.now(timezone.utc)
-
-    def add_order_record(self, order_id: str, order_type: str, status: str,
-                         price: float, qty: float, client_order_id: Optional[str] = None):
-        for order in self.orders:
-            if order.get("order_id") == order_id:
-                order["status"] = status
-                order["updated_at"] = datetime.now(timezone.utc).isoformat()
-                return
-        rec = {
-            "order_id": order_id,
-            "type": order_type,
-            "status": status,
-            "price": price,
-            "qty": qty,
-            "created_at": datetime.now(timezone.utc).isoformat(),
-        }
-        if client_order_id:
-            rec["client_order_id"] = client_order_id
-        self.orders.append(rec)
-
-    # ------------------------------------------------------------
-    # Сериализация
-    # ------------------------------------------------------------
-    def to_dict(self) -> dict:
-        return {
-            "passport_id": self.passport_id,
-            "signal_id": self.signal_id,
-            "strategy": self.strategy,
-            "signal_source": self.signal_source.value if hasattr(self.signal_source, "value") else str(self.signal_source),
-            "client_order_id": self.client_order_id,
-            "symbol": self.symbol,
-            "side": self.side,
-            "status": self.status,
-            # план
-            "entry_price": self.entry_price,
-            "sl_price": self.sl_price,
-            "tp1_price": self.tp1_price,
-            "tp2_price": self.tp2_price,
-            "be_price": self.be_price,
-            # исполнение
-            "planned_size": self.planned_size,
-            "position_size": self.position_size,
-            "filled_qty": self.filled_qty,
-            "fill_price": self.fill_price,
-            "exchange_verified": self.exchange_verified,
-            # риск
-            "target_risk_usdt": self.target_risk_usdt,
-            "actual_risk_usdt": self.actual_risk_usdt,
-            "cap_applied": self.cap_applied,
-            # ордера и время
-            "orders": self.orders,
-            "created_at": self.created_at.isoformat(),
-            "updated_at": self.updated_at.isoformat(),
-            "closed_at": self.closed_at.isoformat() if self.closed_at else None,
-            "timeline": self.timeline,
-            # выход и PnL
-            "exit_reason": self.exit_reason,
-            "cancel_source": self.cancel_source,
-            "exit_price": self.exit_price,
-            "gross_pnl": self.gross_pnl,
-            "commission": self.commission,
-            "realized_pnl": self.realized_pnl,
-            "tp1_pnl": self.tp1_pnl,
-            "tp2_pnl": self.tp2_pnl,
-            "sl_pnl": self.sl_pnl,
-            "sizing_info": self.sizing_info,
-            # Поля состояния закрытия
-            "is_closing": self.is_closing,
-            "closing_source": self.closing_source,
-        }

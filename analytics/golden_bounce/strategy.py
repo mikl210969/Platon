@@ -526,17 +526,23 @@ class GoldenBounceStrategy:
             entry_price = zone.price - (tick_size * offset_ticks)
 
         # ✅ ШАГ 2: Попытка найти кластерный SL
-        cluster_cfg = self.config.get("trading", {}).get("cluster_search", {})
+        # Копия конфига (не мутируем живой) + слияние секций + передача ATR для окна сканирования
+        cluster_search_cfg = self.config.get("trading", {}).get("cluster_search", {})
+        cluster_sl_cfg = self.config.get("trading", {}).get("cluster_sl", {})
         instr_cfg = self.config.get("instruments", {}).get(self.symbol, {})
-        cluster_cfg["min_cluster_volume_usd"] = instr_cfg.get("min_cluster_volume_usd", 20000)
-        
+
+        cluster_cfg = {
+            **cluster_search_cfg,
+            **cluster_sl_cfg,
+            "atr": current_atr,  # ← для окна сканирования в find_cluster_boundary
+            "min_cluster_volume_usd": instr_cfg.get("min_cluster_volume_usd", 20000),
+        }
+
         cluster_boundary_price = zone.find_cluster_boundary(tick_size, cluster_cfg)
         
         zone.bar_history = self.bar_history
         
         # ✅ ШАГ 3: Передаём найденную границу и конфиг кластерного SL в расчёт уровней
-        cluster_sl_cfg = self.config.get("trading", {}).get("cluster_sl", {})
-        
         levels = zone.calculate_sl_tp(
             entry_price, 
             self.sl_buffer_pct, 
@@ -549,15 +555,89 @@ class GoldenBounceStrategy:
             cluster_search_cfg=cluster_cfg
         )
         if levels is None:
-            # ✅ ШАГ 7: используем точную причину отклонения из зоны
             rejection_reason = getattr(zone, "last_rejection_reason", None) or "invalid_risk"
             self._log_autopsy("SIGNAL_REJECTED", {
                 "zone_id": zone.id,
                 "reason": rejection_reason,
                 "sl_source_attempted": "cluster" if cluster_boundary_price else "swing"
             })
-            zone.last_rejection_reason = None  # сброс
+            zone.last_rejection_reason = None
             return
+
+        # ✅ ШАГ 4: Пост-проверка финального SL по обоим капам (ATR + процент)
+        max_distance_atr_mult = cluster_sl_cfg.get("max_distance_atr_mult", 3.0)
+        max_distance_pct = cluster_sl_cfg.get("max_cluster_distance_pct", 0.02)
+
+        sl_source = levels.get("sl_source", "unknown")
+        sl_dist = abs(levels["entry"] - levels["sl"])
+        final_sl_dist_atr = sl_dist / current_atr if current_atr > 0 else 0
+        final_sl_dist_pct = sl_dist / entry_price if entry_price > 0 else 0
+
+        # Логируем телеметрию по каждому сигналу
+        logger.info(f"📏 [{self.symbol}] SL distance: {sl_dist:.4f} "
+                    f"({final_sl_dist_atr:.1f} ATR, {final_sl_dist_pct:.2%}), "
+                    f"source={sl_source}, "
+                    f"caps: ATR≤{max_distance_atr_mult}, pct≤{max_distance_pct}")
+
+        sl_too_far = (final_sl_dist_atr > max_distance_atr_mult or 
+                      final_sl_dist_pct > max_distance_pct)
+
+        if sl_too_far:
+            if sl_source == "cluster":
+                # Кластер слишком далеко — пробуем swing fallback
+                logger.info(f"⚠️ [{self.symbol}] Cluster SL too far ({final_sl_dist_atr:.1f} ATR, "
+                            f"{final_sl_dist_pct:.2%}), trying swing fallback")
+                
+                levels = zone.calculate_sl_tp(
+                    entry_price, 
+                    self.sl_buffer_pct, 
+                    self.tp1_fraction,
+                    swing_sl_cfg=self.swing_sl_cfg,
+                    atr=current_atr,
+                    cluster_boundary_price=None,  # ← принудительно swing
+                    tick_size=tick_size,
+                    cluster_sl_cfg=cluster_sl_cfg,
+                    cluster_search_cfg=cluster_cfg
+                )
+                
+                if levels is None:
+                    self._log_autopsy("SIGNAL_REJECTED", {
+                        "zone_id": zone.id,
+                        "reason": "sl_too_far_both",
+                        "sl_source": "cluster→swing",
+                        "cluster_dist_atr": round(final_sl_dist_atr, 2),
+                        "cluster_dist_pct": round(final_sl_dist_pct, 4),
+                    })
+                    return
+                
+                sl_source = "swing"
+                sl_dist = abs(levels["entry"] - levels["sl"])
+                final_sl_dist_atr = sl_dist / current_atr if current_atr > 0 else 0
+                final_sl_dist_pct = sl_dist / entry_price if entry_price > 0 else 0
+                
+                logger.info(f"🔄 [{self.symbol}] Swing fallback: {sl_dist:.4f} "
+                            f"({final_sl_dist_atr:.1f} ATR, {final_sl_dist_pct:.2%})")
+                
+                # Проверяем swing по тем же капам
+                if final_sl_dist_atr > max_distance_atr_mult or final_sl_dist_pct > max_distance_pct:
+                    self._log_autopsy("SIGNAL_REJECTED", {
+                        "zone_id": zone.id,
+                        "reason": "sl_too_far_both",
+                        "sl_source": "swing",
+                        "final_sl_dist_atr": round(final_sl_dist_atr, 2),
+                        "final_sl_dist_pct": round(final_sl_dist_pct, 4),
+                    })
+                    return
+            else:
+                # Swing изначально слишком далеко — пропускаем сделку
+                self._log_autopsy("SIGNAL_REJECTED", {
+                    "zone_id": zone.id,
+                    "reason": "sl_too_far",
+                    "sl_source": sl_source,
+                    "final_sl_dist_atr": round(final_sl_dist_atr, 2),
+                    "final_sl_dist_pct": round(final_sl_dist_pct, 4),
+                })
+                return
 
         sl_dist = abs(levels["entry"] - levels["sl"])
         tp2_dist = abs(levels["tp2"] - levels["entry"])
@@ -633,12 +713,25 @@ class GoldenBounceStrategy:
             be_price = entry_price + be_offset if zone.trade_side == "LONG" else entry_price - be_offset
             logger.info(f"🛡️ [{self.symbol}] early_BE: {be_price:.4f} (offset={be_offset:.4f}, {early_be_fraction*100:.0f}% to TP1)")
 
+            # ✅ R:R метрики (считаются до создания паспорта)
+            sl_dist = abs(entry_price - levels["sl"])
+            rr_tp1 = abs(levels["tp1"] - entry_price) / sl_dist if sl_dist > 0 else 0.0
+            rr_tp2 = abs(levels["tp2"] - entry_price) / sl_dist if sl_dist > 0 else 0.0
+
             passport = TradePassport(
                 signal_id=zone.id, strategy="GoldenBounce", signal_source=SignalSource.TEST,
                 symbol=self.symbol, side=zone.trade_side, entry_price=entry_price,
                 sl_price=levels["sl"], tp1_price=levels["tp1"], tp2_price=levels["tp2"],
                 be_price=be_price, planned_size=size, position_size=size,
-                target_risk_usdt=risk_usd, status="IDLE"
+                target_risk_usdt=risk_usd, status="IDLE",
+                # ✅ R:R метрики
+                rr_tp1=round(rr_tp1, 2), rr_tp2=round(rr_tp2, 2),
+                # ✅ Информация о зоне
+                zone_price=zone.price,
+                zone_side=zone.side,
+                zone_volume=zone.peak_volume,
+                zone_atr=zone.atr_at_creation,
+                zone_created_at=zone.created_at.isoformat() if zone.created_at else None,
             )
 
             tick_size_map = {"SOLUSDT": 0.01, "BTCUSDT": 0.1, "ETHUSDT": 0.01, "LINKUSDT": 0.001, "BNBUSDT": 0.1, "AVAXUSDT": 0.01, "XRPUSDT": 0.0001}
@@ -666,6 +759,15 @@ class GoldenBounceStrategy:
                 "opposite_cluster_found": levels.get("opposite_cluster_found", False),
                 "opposite_cluster_price": levels.get("opposite_cluster_price"),
                 "tp2_shifted": levels.get("tp2_shifted", False),
+                # ✅ R:R метрики
+                "rr_tp1": round(rr_tp1, 2),
+                "rr_tp2": round(rr_tp2, 2),
+                # ✅ Информация о зоне
+                "zone_price": zone.price,
+                "zone_side": zone.side,
+                "zone_volume": zone.peak_volume,
+                "zone_atr": zone.atr_at_creation,
+                "zone_created_at": zone.created_at.isoformat() if zone.created_at else None,
             }
             self._log_autopsy("SIGNAL_GENERATED", autopsy_record)
 
@@ -684,7 +786,6 @@ class GoldenBounceStrategy:
 
         except Exception as e:
             logger.error(f"🔥 [{self.symbol}] Critical error in _create_passport: {e}", exc_info=True)
-
     async def _handle_wall_event(self, event: Dict[str, Any]):
         evt_type = event.get("event")
         price = event.get("price")
