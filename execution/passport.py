@@ -1,9 +1,9 @@
 """
-Паспорт сделки V2. Хранит полную историю торговой операции.
-Чистая схема: план / исполнение / риск / PnL / выход + таймлайн.
-Мусорные поля архива удалены. Статусы канонические (см. passport_manager.py).
-V3: восстановлены все методы (add_event, add_order_record, to_dict, from_dict,
-    calculate_commission, calculate_leg_pnl) + добавлены R:R метрики и зона.
+Паспорт сделки V3. Полная история торговой операции.
+Структура сгруппирована по логике: идентификация → план → контекст →
+исполнение → риск → LIVE (онлайн-табло) → результат → история → время.
+Порядок полей = порядок ключей в JSON.
+V3.1: добавлена секция live (MAE/MFE, unrealized PnL, расстояния).
 """
 import uuid
 from dataclasses import dataclass, field, asdict
@@ -18,12 +18,6 @@ class SignalSource(Enum):
     TEST = "SelfTest"
 
 
-class MarketMode(Enum):
-    CALM = "calm"
-    NORMAL = "normal"
-    VOLATILE = "volatile"
-
-
 class CloseReason(Enum):
     TP1 = "TP1"
     TP2 = "TP2"
@@ -36,7 +30,6 @@ class CloseReason(Enum):
     NONE = ""
 
 
-# Структура sizing_info по умолчанию (оставлена для обратной совместимости отчётов)
 DEFAULT_SIZING_INFO = {
     "base_risk_usdt": 30.0,
     "adjusted_risk_usdt": 30.0,
@@ -55,10 +48,24 @@ DEFAULT_SIZING_INFO = {
     "fallback_used": False,
 }
 
+DEFAULT_LIVE = {
+    "current_price": 0.0,
+    "unrealized_pnl": 0.0,
+    "unrealized_r": 0.0,
+    "mae_usd": 0.0,
+    "mfe_usd": 0.0,
+    "tp1_hit": False,
+    "tp2_hit": False,
+    "sl_hit": False,
+    "be_activated": False,
+    "hold_time_sec": 0.0,
+    "last_update": None,
+}
+
 
 @dataclass
 class TradePassport:
-    # === Идентификация ===
+    # === 1. Идентификация ===
     passport_id: str = field(
         default_factory=lambda: f"PASS_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
     )
@@ -66,62 +73,48 @@ class TradePassport:
     strategy: str = "AdaptiveZoneV1"
     signal_source: SignalSource = SignalSource.TEST
     client_order_id: Optional[str] = None
-
-    # === Инструмент и направление ===
     symbol: str = "SOLUSDT"
     side: str = "LONG"
+    status: str = "IDLE"
 
-    # === План (уровни сделки) ===
+    # === 2. План (уровни сделки) ===
     entry_price: float = 0.0
     sl_price: float = 0.0
     tp1_price: float = 0.0
     tp2_price: float = 0.0
     be_price: Optional[float] = None
-
-    # ✅ R:R метрики
     rr_tp1: Optional[float] = None
     rr_tp2: Optional[float] = None
 
-    # ✅ Информация о зоне
+    # === 3. Контекст (зона + источник SL) ===
     zone_price: Optional[float] = None
     zone_side: Optional[str] = None
     zone_volume: Optional[float] = None
     zone_atr: Optional[float] = None
     zone_created_at: Optional[str] = None
+    sl_source: Optional[str] = None
+    cluster_boundary_price: Optional[float] = None
 
-    # === Исполнение ===
+    # === 4. Исполнение ===
     planned_size: float = 0.0
     position_size: float = 0.0
     filled_qty: float = 0.0
     fill_price: float = 0.0
     exchange_verified: bool = False
 
-    # === Прозрачный риск ===
+    # === 5. Риск ===
     target_risk_usdt: float = 30.0
     actual_risk_usdt: float = 0.0
     cap_applied: bool = False
+    fee_rate: float = 0.0004
+    sizing_info: Dict[str, Any] = field(default_factory=lambda: dict(DEFAULT_SIZING_INFO))
 
-    # === Комиссия ===
-    fee_rate: float = 0.0004  # 0.04% — стандарт Bybit
+    # === 6. LIVE (онлайн-табло) ===
+    live: Dict[str, Any] = field(default_factory=lambda: dict(DEFAULT_LIVE))
 
-    # === История ордеров ===
-    orders: List[Dict[str, Any]] = field(default_factory=list)
-
-    # === Таймлайн событий ===
-    timeline: List[Dict[str, Any]] = field(default_factory=list)
-
-    # === Временные метки ===
-    created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
-    updated_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
-    closed_at: Optional[datetime] = None
-
-    # === Состояние ===
-    status: str = "IDLE"
-    exit_reason: str = ""
-    cancel_source: Optional[str] = None
-
-    # === PnL и выход ===
+    # === 7. Результат ===
     exit_price: float = 0.0
+    exit_reason: str = ""
     gross_pnl: float = 0.0
     commission: float = 0.0
     realized_pnl: float = 0.0
@@ -129,16 +122,22 @@ class TradePassport:
     tp2_pnl: float = 0.0
     sl_pnl: float = 0.0
 
-    # === Sizing ===
-    sizing_info: Dict[str, Any] = field(default_factory=lambda: dict(DEFAULT_SIZING_INFO))
+    # === 8. История ===
+    orders: List[Dict[str, Any]] = field(default_factory=list)
+    timeline: List[Dict[str, Any]] = field(default_factory=list)
 
-    # === Флаги закрытия ===
+    # === 9. Время ===
+    created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    updated_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    closed_at: Optional[datetime] = None
+
+    # === 10. Флаги закрытия ===
     is_closing: bool = False
     closing_source: str = ""
+    cancel_source: Optional[str] = None
 
-    # === Методы ===
+    # === Методы событий ===
     def add_event(self, event: str, details: str, source: str = "SYSTEM"):
-        """Добавляет событие в таймлайн паспорта."""
         self.timeline.append({
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "event": event,
@@ -149,7 +148,6 @@ class TradePassport:
 
     def add_order_record(self, order_id: str, order_type: str, status: str,
                          price: float, qty: float, client_order_id: Optional[str] = None):
-        """Добавляет запись об ордере в историю паспорта."""
         record = {
             "order_id": order_id,
             "type": order_type,
@@ -163,20 +161,49 @@ class TradePassport:
         self.orders.append(record)
         self.updated_at = datetime.now(timezone.utc)
 
+    # === Расчёты ===
     def calculate_commission(self, price: float, qty: float) -> float:
-        """Считает комиссию по сделке (entry или exit)."""
         return price * qty * self.fee_rate
 
     def calculate_leg_pnl(self, exit_price: float, qty: float) -> float:
-        """Считает PnL для одной ноги (части позиции)."""
         if self.side == "LONG":
             return (exit_price - self.entry_price) * qty
+        return (self.entry_price - exit_price) * qty
+
+    def update_live(self, current_price: float):
+        """Обновляет онлайн-табло при каждом тике цены. Вызывается из position_monitor."""
+        qty = self.filled_qty or self.position_size
+        if qty <= 0 or self.entry_price <= 0:
+            return
+
+        if self.side == "LONG":
+            upnl = (current_price - self.entry_price) * qty
         else:
-            return (self.entry_price - exit_price) * qty
+            upnl = (self.entry_price - current_price) * qty
+
+        self.live["current_price"] = current_price
+        self.live["unrealized_pnl"] = round(upnl, 4)
+        if self.actual_risk_usdt > 0:
+            self.live["unrealized_r"] = round(upnl / self.actual_risk_usdt, 2)
+
+        # MAE — худшее отклонение, MFE — лучшее
+        if upnl < self.live["mae_usd"]:
+            self.live["mae_usd"] = round(upnl, 4)
+        if upnl > self.live["mfe_usd"]:
+            self.live["mfe_usd"] = round(upnl, 4)
+
+        now = datetime.now(timezone.utc)
+        self.live["hold_time_sec"] = round((now - self.created_at).total_seconds(), 1)
+        self.live["last_update"] = now.isoformat()
+
+    def mark_hit(self, level: str):
+        """Фиксирует достижение уровня: tp1 / tp2 / sl / be."""
+        key = {"tp1": "tp1_hit", "tp2": "tp2_hit", "sl": "sl_hit", "be": "be_activated"}.get(level)
+        if key:
+            self.live[key] = True
 
     # === Сериализация ===
     def to_dict(self) -> dict:
-        """Сериализация паспорта в JSON-совместимый dict."""
         data = asdict(self)
         for key in ("created_at", "updated_at", "closed_at"):
             if isinstance(data.get(key), datetime):
@@ -187,7 +214,6 @@ class TradePassport:
 
     @classmethod
     def from_dict(cls, data: dict) -> "TradePassport":
-        """Десериализация паспорта из dict."""
         data = dict(data)
         for key in ("created_at", "updated_at", "closed_at"):
             val = data.get(key)
@@ -202,5 +228,10 @@ class TradePassport:
                 data["signal_source"] = SignalSource(ss)
             except ValueError:
                 data["signal_source"] = SignalSource.TEST
+        # Слияние live с дефолтом (защита от неполных старых данных)
+        if isinstance(data.get("live"), dict):
+            merged = dict(DEFAULT_LIVE)
+            merged.update(data["live"])
+            data["live"] = merged
         valid_fields = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
         return cls(**valid_fields)

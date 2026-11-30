@@ -243,6 +243,11 @@ class PositionMonitor:
                         passport.exit_price = exit_price
                         passport.gross_pnl = passport.tp1_pnl + passport.tp2_pnl + passport.sl_pnl
                         passport.realized_pnl = passport.gross_pnl - passport.commission
+
+                        # ✅ Онлайн-табло: фиксируем закрытие
+                        level = "tp1" if exit_reason == "TP1" else ("tp2" if exit_reason == "TP2" else "sl")
+                        passport.mark_hit(level)
+                        passport.update_live(exit_price)                        
                         
                         passport.add_event("EXCHANGE: POSITION_CLOSED",
                                            f"Позиция закрыта биржей (size=0). Exit: {exit_price}, Reason: {exit_reason}, PnL: {passport.realized_pnl:.2f}",
@@ -317,6 +322,13 @@ class PositionMonitor:
                 passport.position_size = passport.filled_qty
                 passport.exchange_verified = True
 
+                # ✅ Инициализация онлайн-табло
+                passport.update_live(passport.entry_price)
+                passport.live["tp1_hit"] = False
+                passport.live["tp2_hit"] = False
+                passport.live["sl_hit"] = False
+                passport.live["be_activated"] = False
+
                 entry_comm = exec_fee if exec_fee > 0 else passport.calculate_commission(passport.entry_price, passport.filled_qty)
                 passport.commission += entry_comm
 
@@ -351,6 +363,10 @@ class PositionMonitor:
                 passport.tp1_pnl = tp1_pnl
                 passport.gross_pnl = passport.tp1_pnl + passport.tp2_pnl + passport.sl_pnl
                 passport.realized_pnl = passport.gross_pnl - passport.commission
+
+                # ✅ Онлайн-табло: TP1 достигнут
+                passport.mark_hit("tp1")
+                passport.update_live(passport.tp1_price)                
 
                 passport.add_event("EXCHANGE: TP1_FILLED",
                                 f"TP1 исполнен. P&L: {tp1_pnl:.2f}, комиссия: {tp1_comm:.4f}", source="UDS")
@@ -446,6 +462,11 @@ class PositionMonitor:
                 passport.exit_price = price
                 passport.gross_pnl = passport.tp1_pnl + passport.tp2_pnl + passport.sl_pnl
                 passport.realized_pnl = passport.gross_pnl - passport.commission
+
+                # ✅ Онлайн-табло: фиксируем уровень и финальную цену
+                level = "tp2" if order_type == "LIMIT_TP2" else ("be" if order_type in ("STOP_SL_BE",) else "sl")
+                passport.mark_hit(level)
+                passport.update_live(price)                
 
                 passport.add_event("EXCHANGE: CLOSED",
                                    f"Причина: {reason}, Gross: {passport.gross_pnl:.2f}, "

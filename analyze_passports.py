@@ -1,250 +1,220 @@
 """
-Анализ паспортов PLATO V2 с детальной разбивкой по инструментам.
-Версия: 2.0 - Мультивалютная аналитика
+Анализ паспортов PLATO V3.
+Работает с новой структурой: группировка полей + секция live (MAE/MFE).
+Фильтрует фантомы (RECON sync) и показывает качество входа.
 """
-
 import json
+import sys
 from pathlib import Path
 from datetime import datetime
 from collections import defaultdict
 
+PASSPORTS_DIR = Path("data/passports")
 
-def load_passports(passports_dir: str = "data/passports") -> list:
-    """Загрузить все паспорта из директории."""
+
+def load_passports():
+    """Загружает все паспорта, сортирует по времени."""
+    files = sorted(PASSPORTS_DIR.glob("*.json"), key=lambda p: p.stat().st_mtime)
     passports = []
-    path = Path(passports_dir)
-    
-    if not path.exists():
-        print(f"❌ Директория не найдена: {passports_dir}")
-        return passports
-    
-    for file in path.glob("*.json"):
+    for f in files:
         try:
-            with open(file, "r", encoding="utf-8") as f:
-                passport = json.load(f)
-                passports.append(passport)
+            with open(f, "r", encoding="utf-8-sig") as fh:
+                passports.append(json.load(fh))
         except Exception as e:
-            print(f"⚠️ Ошибка чтения {file.name}: {e}")
-    
+            print(f"⚠️ Ошибка чтения {f.name}: {e}")
     return passports
 
 
-def analyze_passport(passport: dict) -> dict:
-    """Извлечь ключевые метрики из паспорта."""
-    return {
-        "passport_id": passport.get("passport_id", "UNKNOWN"),
-        "symbol": passport.get("symbol", "UNKNOWN"),
-        "side": passport.get("side", "UNKNOWN"),
-        "status": passport.get("status", "UNKNOWN"),
-        "entry_price": passport.get("entry_price", 0.0),
-        "exit_price": passport.get("exit_price", 0.0),
-        "sl_price": passport.get("sl_price", 0.0),
-        "tp1_price": passport.get("tp1_price", 0.0),
-        "tp2_price": passport.get("tp2_price", 0.0),
-        "position_size": passport.get("position_size", 0.0),
-        "realized_pnl": passport.get("realized_pnl", 0.0),
-        "commission": passport.get("commission", 0.0),
-        "exit_reason": passport.get("exit_reason", "UNKNOWN"),
-        "created_at": passport.get("created_at", ""),
-    }
+def is_phantom(p):
+    """Фантом = первая запись в timeline это ENTRY_GUARD (RECON подхват)."""
+    timeline = p.get("timeline", [])
+    if timeline and timeline[0].get("event") == "ERROR: ENTRY_GUARD":
+        return True
+    return False
 
 
-def calculate_metrics(trades: list) -> dict:
-    """Рассчитать метрики для списка сделок."""
-    if not trades:
-        return {
-            "total": 0,
-            "closed": 0,
-            "wins": 0,
-            "losses": 0,
-            "breakeven": 0,
-            "net_pnl": 0.0,
-            "gross_profit": 0.0,
-            "gross_loss": 0.0,
-            "total_commission": 0.0,
-            "win_rate": 0.0,
-            "profit_factor": 0.0,
-            "avg_win": 0.0,
-            "avg_loss": 0.0,
-            "avg_pnl": 0.0,
-            "by_exit_reason": defaultdict(lambda: {"count": 0, "wins": 0, "pnl": 0.0}),
-        }
-    
-    closed = [t for t in trades if t["status"] == "CLOSED"]
-    wins = [t for t in closed if t["realized_pnl"] > 0.01]
-    losses = [t for t in closed if t["realized_pnl"] < -0.01]
-    breakeven = [t for t in closed if -0.01 <= t["realized_pnl"] <= 0.01]
-    
-    net_pnl = sum(t["realized_pnl"] for t in closed)
-    gross_profit = sum(t["realized_pnl"] for t in wins)
-    gross_loss = sum(t["realized_pnl"] for t in losses)
-    total_commission = sum(t["commission"] for t in closed)
-    
-    win_rate = (len(wins) / len(closed) * 100) if closed else 0.0
-    profit_factor = abs(gross_profit / gross_loss) if gross_loss != 0 else 0.0
-    
-    avg_win = (gross_profit / len(wins)) if wins else 0.0
-    avg_loss = (gross_loss / len(losses)) if losses else 0.0
-    avg_pnl = (net_pnl / len(closed)) if closed else 0.0
-    
-    by_exit_reason = defaultdict(lambda: {"count": 0, "wins": 0, "pnl": 0.0})
-    for t in closed:
-        reason = t["exit_reason"] if t["exit_reason"] else "UNKNOWN"
-        by_exit_reason[reason]["count"] += 1
-        by_exit_reason[reason]["pnl"] += t["realized_pnl"]
-        if t["realized_pnl"] > 0.01:
-            by_exit_reason[reason]["wins"] += 1
-    
-    return {
-        "total": len(trades),
-        "closed": len(closed),
-        "wins": len(wins),
-        "losses": len(losses),
-        "breakeven": len(breakeven),
-        "net_pnl": net_pnl,
-        "gross_profit": gross_profit,
-        "gross_loss": gross_loss,
-        "total_commission": total_commission,
-        "win_rate": win_rate,
-        "profit_factor": profit_factor,
-        "avg_win": avg_win,
-        "avg_loss": avg_loss,
-        "avg_pnl": avg_pnl,
-        "by_exit_reason": dict(by_exit_reason),
-    }
+def analyze(all_passports):
+    # Фильтруем фантомы
+    passports = [p for p in all_passports if not is_phantom(p)]
+    closed = [p for p in passports if p.get("status") == "CLOSED"]
 
-
-def print_separator(char: str = "─", length: int = 80):
-    """Вывести разделительную линию."""
-    print(char * length)
-
-
-def print_metrics_section(title: str, metrics: dict, show_details: bool = True):
-    """Вывести секцию с метриками."""
-    print(f"\n📈 {title}")
-    print_separator("─")
-    print(f"  Всего паспортов:      {metrics['total']}")
-    print(f"  Закрытых сделок:      {metrics['closed']}")
-    print(f"  Выигрышных:           {metrics['wins']}")
-    print(f"  Проигрышных:          {metrics['losses']}")
-    print(f"  Безубыточных:         {metrics['breakeven']}")
-    print()
-    print(f"  Net P&L:              {metrics['net_pnl']:+.2f} USDT")
-    print(f"  Gross Profit:         +{metrics['gross_profit']:.2f} USDT")
-    print(f"  Gross Loss:           {metrics['gross_loss']:.2f} USDT")
-    print(f"  Total Commission:     {metrics['total_commission']:.2f} USDT")
-    print()
-    
-    if metrics['closed'] > 0:
-        print(f"  Win Rate:             {metrics['win_rate']:.1f}% ({metrics['wins']}/{metrics['closed']})")
-        print(f"  Profit Factor:        {metrics['profit_factor']:.2f}")
-        print(f"  Avg Win:              +{metrics['avg_win']:.2f} USDT")
-        print(f"  Avg Loss:             {metrics['avg_loss']:.2f} USDT")
-        print(f"  Avg P&L per trade:    {metrics['avg_pnl']:+.2f} USDT")
-    
-    if show_details and metrics['by_exit_reason']:
-        print()
-        print(f"  🎯 РАЗБИВКА ПО ПРИЧИНЕ ВЫХОДА")
-        print_separator("─", 60)
-        for reason, data in sorted(metrics['by_exit_reason'].items()):
-            win_rate = (data['wins'] / data['count'] * 100) if data['count'] > 0 else 0
-            print(f"  {reason:<15} | Сделок: {data['count']:<3} | Win: {win_rate:>5.1f}% | P&L: {data['pnl']:+.2f} USDT")
-
-
-def print_symbol_section(symbol: str, trades: list, metrics: dict):
-    """Вывести детальную секцию по символу."""
-    print(f"\n{'='*80}")
-    print(f"📊 {symbol}")
-    print(f"{'='*80}")
-    
-    # Сводка по сторонам
-    long_trades = [t for t in trades if t["side"] == "LONG"]
-    short_trades = [t for t in trades if t["side"] == "SHORT"]
-    
-    print(f"  LONG сделок:   {len(long_trades)}")
-    print(f"  SHORT сделок:  {len(short_trades)}")
-    
-    # Метрики
-    print_metrics_section("МЕТРИКИ", metrics, show_details=True)
-    
-    # Последние 5 сделок по символу
-    if trades:
-        print(f"\n  🕐 ПОСЛЕДНИЕ 5 СДЕЛОК ПО {symbol}")
-        print_separator("─", 80)
-        recent = sorted(trades, key=lambda x: x["created_at"], reverse=True)[:5]
-        for t in recent:
-            status_icon = "✅" if t["status"] == "CLOSED" else "⏳" if t["status"] == "POSITION_OPEN" else "⚠️"
-            pnl_str = f"{t['realized_pnl']:+.2f}" if t["realized_pnl"] != 0 else "0.00"
-            exit_str = f"{t['exit_price']:.2f}" if t["exit_price"] > 0 else "—"
-            print(f"  {status_icon} {t['side']:<5} | Entry: {t['entry_price']:<10.2f} | Exit: {exit_str:<10} | {t['exit_reason']:<10} | P&L: {pnl_str} USDT")
-
-
-def main():
-    """Главная функция анализа."""
-    print("="*80)
-    print(f"📊 АНАЛИЗ ПАСПОРТОВ PLATO V2 | {datetime.now().strftime('%Y-%m-%d %H:%M')}")
-    print("="*80)
-    
-    # Загрузка паспортов
-    passports = load_passports()
     if not passports:
-        print("❌ Паспорта не найдены!")
+        print("\n⚠️ Паспортов нет. Запусти платформу и дождись первой сделки.")
         return
-    
-    print(f"\n📁 Загружено паспортов: {len(passports)}")
-    
-    # Обработка паспортов
-    all_trades = [analyze_passport(p) for p in passports]
-    
-    # Группировка по символам
+
+    print(f"\n{'='*70}")
+    print(f"📊 АНАЛИЗ ПАСПОРТОВ PLATO V3 | {datetime.now().strftime('%Y-%m-%d %H:%M')}")
+    print(f"{'='*70}")
+    print(f"\n📁 Загружено: {len(all_passports)} | Фантомов отфильтровано: {len(all_passports) - len(passports)}")
+    print(f"   Активных: {len([p for p in passports if p.get('status') != 'CLOSED'])} | Закрытых: {len(closed)}")
+
+    if not closed:
+        print("\n⚠️ Закрытых сделок нет. Ждём первую.")
+        return
+
+    # === ОБЩИЕ МЕТРИКИ ===
+    wins = [p for p in closed if p.get("realized_pnl", 0) > 0]
+    losses = [p for p in closed if p.get("realized_pnl", 0) < 0]
+    breakeven = [p for p in closed if p.get("realized_pnl", 0) == 0]
+
+    net_pnl = sum(p.get("realized_pnl", 0) for p in closed)
+    gross_profit = sum(p.get("realized_pnl", 0) for p in wins)
+    gross_loss = sum(p.get("realized_pnl", 0) for p in losses)
+    total_commission = sum(p.get("commission", 0) for p in closed)
+
+    win_rate = len(wins) / len(closed) * 100 if closed else 0
+    profit_factor = abs(gross_profit / gross_loss) if gross_loss != 0 else 0.0
+    avg_win = gross_profit / len(wins) if wins else 0
+    avg_loss = gross_loss / len(losses) if losses else 0
+
+    print(f"\n📈 ОБЩИЕ МЕТРИКИ ({len(closed)} сделок)")
+    print(f"{'─'*70}")
+    print(f"  Выигрышных:       {len(wins)}")
+    print(f"  Проигрышных:      {len(losses)}")
+    print(f"  Безубыточных:     {len(breakeven)}")
+    print(f"  Net P&L:          {net_pnl:+.2f} USDT")
+    print(f"  Gross Profit:     {gross_profit:+.2f} USDT")
+    print(f"  Gross Loss:       {gross_loss:+.2f} USDT")
+    print(f"  Commission:       {total_commission:.2f} USDT")
+    print(f"  Win Rate:         {win_rate:.1f}%")
+    print(f"  Profit Factor:    {profit_factor:.2f}")
+    print(f"  Avg Win:          {avg_win:+.2f} USDT")
+    print(f"  Avg Loss:         {avg_loss:+.2f} USDT")
+    print(f"  Avg P&L/trade:    {net_pnl/len(closed):+.2f} USDT")
+
+    # === РАЗБИВКА ПО ПРИЧИНЕ ВЫХОДА ===
+    by_reason = defaultdict(list)
+    for p in closed:
+        reason = p.get("exit_reason") or "UNKNOWN"
+        by_reason[reason].append(p)
+
+    print(f"\n🎯 РАЗБИВКА ПО ПРИЧИНЕ ВЫХОДА")
+    print(f"{'─'*70}")
+    print(f"  {'Reason':<15} | {'Count':>5} | {'Win%':>6} | {'P&L':>12}")
+    print(f"  {'─'*15}-+-{'─'*5}-+-{'─'*6}-+-{'─'*12}")
+    for reason, deals in sorted(by_reason.items()):
+        w = sum(1 for d in deals if d.get("realized_pnl", 0) > 0)
+        wr = w / len(deals) * 100
+        pnl = sum(d.get("realized_pnl", 0) for d in deals)
+        print(f"  {reason:<15} | {len(deals):>5} | {wr:>5.1f}% | {pnl:>+11.2f} USDT")
+
+    # === РАЗБИВКА ПО ИСТОЧНИКУ SL ===
+    by_sl_source = defaultdict(list)
+    for p in closed:
+        src = p.get("sl_source") or "unknown"
+        by_sl_source[src].append(p)
+
+    print(f"\n🔍 РАЗБИВКА ПО ИСТОЧНИКУ SL")
+    print(f"{'─'*70}")
+    for src, deals in sorted(by_sl_source.items()):
+        pnl = sum(d.get("realized_pnl", 0) for d in deals)
+        print(f"  {src:<12} | {len(deals):>3} сделок | P&L: {pnl:+.2f} USDT")
+
+    # === ОНЛАЙН-ТАБЛО: MAE/MFE анализ ===
+    passports_with_live = [p for p in closed if p.get("live")]
+    if passports_with_live:
+        print(f"\n📡 КАЧЕСТВО ВХОДА (MAE/MFE из live-табло)")
+        print(f"{'─'*70}")
+        mae_values = [p["live"].get("mae_usd", 0) for p in passports_with_live if p["live"].get("mae_usd")]
+        mfe_values = [p["live"].get("mfe_usd", 0) for p in passports_with_live if p["live"].get("mfe_usd")]
+        if mae_values:
+            print(f"  Средний MAE (худшее отклонение): {sum(mae_values)/len(mae_values):+.2f} USDT")
+        if mfe_values:
+            print(f"  Средний MFE (лучшее отклонение): {sum(mfe_values)/len(mfe_values):+.2f} USDT")
+
+        # Сколько раз достигали TP1/TP2
+        tp1_hits = sum(1 for p in passports_with_live if p["live"].get("tp1_hit"))
+        tp2_hits = sum(1 for p in passports_with_live if p["live"].get("tp2_hit"))
+        sl_hits = sum(1 for p in passports_with_live if p["live"].get("sl_hit"))
+        be_hits = sum(1 for p in passports_with_live if p["live"].get("be_activated"))
+        print(f"\n  Достижения уровней:")
+        print(f"    TP1 hit:  {tp1_hits}/{len(passports_with_live)}")
+        print(f"    TP2 hit:  {tp2_hits}/{len(passports_with_live)}")
+        print(f"    SL hit:   {sl_hits}/{len(passports_with_live)}")
+        print(f"    BE hit:   {be_hits}/{len(passports_with_live)}")
+
+    # === ДЕТАЛИ ПО ИНСТРУМЕНТАМ ===
     by_symbol = defaultdict(list)
-    for trade in all_trades:
-        by_symbol[trade["symbol"]].append(trade)
-    
-    # Общий анализ
-    total_metrics = calculate_metrics(all_trades)
-    
-    # Вывод общего итога
-    print_metrics_section("ОБЩИЕ МЕТРИКИ (ВСЕ ИНСТРУМЕНТЫ)", total_metrics, show_details=True)
-    
-    # Аномалии (ERROR_STATE)
-    errors = [t for t in all_trades if t["status"] == "ERROR_STATE"]
-    if errors:
-        print(f"\n⚠️ АНОМАЛИИ (требуют проверки)")
-        print_separator("─")
-        for t in errors:
-            print(f"  [{t['passport_id']}] {t['side']} @ {t['entry_price']}")
-            print(f"    SL: {t['sl_price']} | Exit: {t['exit_price'] if t['exit_price'] > 0 else '—'} | P&L: {t['realized_pnl']:+.2f}$")
-            print(f"    ⚠️ Статус ERROR_STATE")
-            print(f"    📅 {t['created_at']}")
-            print()
-    
-    # Детальный анализ по каждому символу
-    print(f"\n{'='*80}")
+    for p in closed:
+        by_symbol[p.get("symbol", "UNKNOWN")].append(p)
+
+    print(f"\n{'='*70}")
     print(f"📊 ДЕТАЛЬНЫЙ АНАЛИЗ ПО ИНСТРУМЕНТАМ")
-    print(f"{'='*80}")
-    
-    for symbol in sorted(by_symbol.keys()):
-        trades = by_symbol[symbol]
-        metrics = calculate_metrics(trades)
-        print_symbol_section(symbol, trades, metrics)
-    
-    # Сравнительная таблица по символам
-    print(f"\n{'='*80}")
+    print(f"{'='*70}")
+
+    for symbol, deals in sorted(by_symbol.items()):
+        long_deals = [d for d in deals if d.get("side") == "LONG"]
+        short_deals = [d for d in deals if d.get("side") == "SHORT"]
+        wins_s = [d for d in deals if d.get("realized_pnl", 0) > 0]
+        losses_s = [d for d in deals if d.get("realized_pnl", 0) < 0]
+        net_s = sum(d.get("realized_pnl", 0) for d in deals)
+        gp_s = sum(d.get("realized_pnl", 0) for d in wins_s)
+        gl_s = sum(d.get("realized_pnl", 0) for d in losses_s)
+        wr_s = len(wins_s) / len(deals) * 100 if deals else 0
+        pf_s = abs(gp_s / gl_s) if gl_s != 0 else 0.0
+
+        print(f"\n{'─'*70}")
+        print(f"📊 {symbol}")
+        print(f"{'─'*70}")
+        print(f"  LONG сделок:   {len(long_deals)}")
+        print(f"  SHORT сделок:  {len(short_deals)}")
+        print(f"\n  МЕТРИКИ")
+        print(f"  {'─'*70}")
+        print(f"  Всего паспортов:      {len(deals)}")
+        print(f"  Выигрышных:           {len(wins_s)}")
+        print(f"  Проигрышных:          {len(losses_s)}")
+        print(f"  Net P&L:              {net_s:+.2f} USDT")
+        print(f"  Gross Profit:         {gp_s:+.2f} USDT")
+        print(f"  Gross Loss:           {gl_s:+.2f} USDT")
+        print(f"  Win Rate:             {wr_s:.1f}%")
+        print(f"  Profit Factor:        {pf_s:.2f}")
+        print(f"  Avg P&L per trade:    {net_s/len(deals):+.2f} USDT")
+
+        # Разбивка по причинам
+        by_reason_s = defaultdict(list)
+        for d in deals:
+            by_reason_s[d.get("exit_reason") or "UNKNOWN"].append(d)
+
+        print(f"\n  🎯 РАЗБИВКА ПО ПРИЧИНЕ ВЫХОДА")
+        for reason, sub_deals in sorted(by_reason_s.items()):
+            w = sum(1 for d in sub_deals if d.get("realized_pnl", 0) > 0)
+            wr = w / len(sub_deals) * 100
+            pnl = sum(d.get("realized_pnl", 0) for d in sub_deals)
+            print(f"    {reason:<12} | Сделок: {len(sub_deals):>2} | Win: {wr:>5.1f}% | P&L: {pnl:+.2f} USDT")
+
+        # Последние 5 сделок
+        print(f"\n  🕐 ПОСЛЕДНИЕ 5 СДЕЛОК ПО {symbol}")
+        print(f"  {'─'*70}")
+        for d in deals[-5:]:
+            emoji = "✅" if d.get("realized_pnl", 0) >= 0 else "❌"
+            side = d.get("side", "?")
+            entry = d.get("entry_price", 0)
+            exit_p = d.get("exit_price", 0)
+            reason = d.get("exit_reason", "?")
+            pnl = d.get("realized_pnl", 0)
+            print(f"    {emoji} {side:<5} | Entry: {entry:<10} | Exit: {exit_p:<10} | {reason:<8} | P&L: {pnl:+.2f} USDT")
+
+    # === СРАВНИТЕЛЬНАЯ ТАБЛИЦА ===
+    print(f"\n{'='*70}")
     print(f"📊 СРАВНИТЕЛЬНАЯ ТАБЛИЦА ПО ИНСТРУМЕНТАМ")
-    print(f"{'='*80}")
-    print(f"{'Символ':<10} | {'Сделок':>6} | {'Закрыто':>7} | {'Win Rate':>8} | {'PF':>6} | {'Net P&L':>10} | {'Gross Profit':>12} | {'Gross Loss':>11}")
-    print_separator("─", 80)
-    
-    for symbol in sorted(by_symbol.keys()):
-        trades = by_symbol[symbol]
-        metrics = calculate_metrics(trades)
-        print(f"{symbol:<10} | {metrics['total']:>6} | {metrics['closed']:>7} | {metrics['win_rate']:>7.1f}% | {metrics['profit_factor']:>6.2f} | {metrics['net_pnl']:>+10.2f} | {metrics['gross_profit']:>+12.2f} | {metrics['gross_loss']:>+11.2f}")
-    
-    print(f"\n{'='*80}")
-    print(f"✅ Анализ завершен.")
-    print(f"{'='*80}")
+    print(f"{'='*70}")
+    print(f"{'Символ':<10} | {'Сделок':>6} | {'Win Rate':>8} | {'PF':>6} | {'Net P&L':>10}")
+    print(f"{'─'*10}-+-{'─'*6}-+-{'─'*8}-+-{'─'*6}-+-{'─'*10}")
+    for symbol, deals in sorted(by_symbol.items()):
+        wins_s = [d for d in deals if d.get("realized_pnl", 0) > 0]
+        losses_s = [d for d in deals if d.get("realized_pnl", 0) < 0]
+        net_s = sum(d.get("realized_pnl", 0) for d in deals)
+        gp_s = sum(d.get("realized_pnl", 0) for d in wins_s)
+        gl_s = sum(d.get("realized_pnl", 0) for d in losses_s)
+        wr_s = len(wins_s) / len(deals) * 100 if deals else 0
+        pf_s = abs(gp_s / gl_s) if gl_s != 0 else 0.0
+        print(f"{symbol:<10} | {len(deals):>6} | {wr_s:>7.1f}% | {pf_s:>6.2f} | {net_s:>+9.2f}")
+
+    print(f"\n{'='*70}")
+    print(f"✅ Анализ завершён.")
+    print(f"{'='*70}")
 
 
 if __name__ == "__main__":
-    main()
+    passports = load_passports()
+    analyze(passports)
