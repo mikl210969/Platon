@@ -46,7 +46,7 @@ trading:
     quick_signal_coefficient: 2.0
     min_liquid_levels: 3
     min_liquid_width_ticks: 5
-    max_liquid_volume_pct: 0.10
+    max_liquid_volume_pct: 2.0
     max_depth_atr_mult: 0.3
     max_depth_price_pct: 0.0005
 
@@ -55,8 +55,8 @@ trading:
     buffer_atr_mult: 0.1
     buffer_min_ticks: 3
     buffer_cold_start_ticks: 5
-    max_distance_atr_mult: 3.0  # ✅ ОЖИВЛЁН: было 2.0, стало 3.0 (GoldenBounce: кластер в 2-3 ATR)
-    max_cluster_distance_pct: 0.02  # ✅ страховочный кап при всплеске ATR
+    max_distance_atr_mult: 3.0
+    max_cluster_distance_pct: 0.02
     use_hvn_validation: true
     hvn_max_age_sec: 1800
     hvn_match_tolerance_ticks: 10
@@ -82,7 +82,7 @@ trading:
         min_rr_ratio: 1.0
         risk_slippage_mult: 1.2
         fee_rate: 0.0004
-        entry_offset_ticks: 6  # ✅ Компромисс: было 4, стало 6 (баланс fill%/цены входа)
+        entry_offset_ticks: 6
 
       session_multipliers:
         asian_night: { k_wall: 2.5, k_atr_sl_buffer: 1.0, k_atr_retracement: 1.2, k_delta: 0.8 }
@@ -125,7 +125,6 @@ trading:
         pull_cycle_demerit: 0.5
         max_pull_cycles: 3
 
-# ✅ Пороги стен по бэктесту (между P90 и P95, с запасом для демо)
 instruments:
   SOLUSDT:
     enabled: true
@@ -142,7 +141,7 @@ instruments:
   BNBUSDT:
     enabled: true
     min_wall_value_usd: 3000
-    min_cluster_volume_usd: 1500
+    min_cluster_volume_usd: 50
   AVAXUSDT:
     enabled: true
     min_wall_value_usd: 1500
