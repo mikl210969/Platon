@@ -132,8 +132,8 @@ instruments:
     min_cluster_volume_usd: 15000
   BTCUSDT:
     enabled: true
-    min_wall_value_usd: 100000
-    min_cluster_volume_usd: 50000
+    min_wall_value_usd: 30000
+    min_cluster_volume_usd: 3000  # было 15000
   XRPUSDT:
     enabled: true
     min_wall_value_usd: 10000
