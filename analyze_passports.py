@@ -2,6 +2,7 @@
 Анализ паспортов PLATO V3.
 Работает с новой структурой: группировка полей + секция live (MAE/MFE).
 Фильтрует фантомы (RECON sync) и показывает качество входа.
+v3.1: ORDER_CANCELLED/ORDER_REJECTED вынесены в отдельный блок, не искажают метрики.
 """
 import json
 import sys
@@ -36,23 +37,41 @@ def is_phantom(p):
 def analyze(all_passports):
     # Фильтруем фантомы
     passports = [p for p in all_passports if not is_phantom(p)]
-    closed = [p for p in passports if p.get("status") == "CLOSED"]
 
     if not passports:
         print("\n⚠️ Паспортов нет. Запусти платформу и дождись первой сделки.")
         return
 
+    # Разделяем на три категории
+    terminal_cancelled = {"ORDER_CANCELLED", "ORDER_REJECTED"}
+    closed = [p for p in passports if p.get("status") == "CLOSED"]
+    cancelled = [p for p in passports if p.get("status") in terminal_cancelled]
+    active = [p for p in passports if p.get("status") not in {"CLOSED", *terminal_cancelled}]
+
     print(f"\n{'='*70}")
     print(f"📊 АНАЛИЗ ПАСПОРТОВ PLATO V3 | {datetime.now().strftime('%Y-%m-%d %H:%M')}")
     print(f"{'='*70}")
     print(f"\n📁 Загружено: {len(all_passports)} | Фантомов отфильтровано: {len(all_passports) - len(passports)}")
-    print(f"   Активных: {len([p for p in passports if p.get('status') != 'CLOSED'])} | Закрытых: {len(closed)}")
+    print(f"   Активных: {len(active)} | Закрытых (CLOSED): {len(closed)} | Отменённых: {len(cancelled)}")
+
+    # === БЛОК ОТМЕНЁННЫХ (до основных метрик, чтобы сразу было видно) ===
+    if cancelled:
+        print(f"\n🚫 ОТМЕНЁННЫЕ ОРДЕРА ({len(cancelled)})")
+        print(f"{'─'*70}")
+        for p in cancelled:
+            status = p.get("status", "?")
+            symbol = p.get("symbol", "?")
+            side = p.get("side", "?")
+            entry = p.get("entry_price", 0)
+            cancel_src = p.get("cancel_source") or "N/A"
+            reason = p.get("exit_reason") or "—"
+            print(f"  [{status}] {symbol} {side} @ {entry} | cancel_source={cancel_src} | reason={reason}")
 
     if not closed:
-        print("\n⚠️ Закрытых сделок нет. Ждём первую.")
+        print("\n⚠️ Закрытых сделок (CLOSED) нет. Ждём первую.")
         return
 
-    # === ОБЩИЕ МЕТРИКИ ===
+    # === ОБЩИЕ МЕТРИКИ (только по CLOSED) ===
     wins = [p for p in closed if p.get("realized_pnl", 0) > 0]
     losses = [p for p in closed if p.get("realized_pnl", 0) < 0]
     breakeven = [p for p in closed if p.get("realized_pnl", 0) == 0]
@@ -67,7 +86,7 @@ def analyze(all_passports):
     avg_win = gross_profit / len(wins) if wins else 0
     avg_loss = gross_loss / len(losses) if losses else 0
 
-    print(f"\n📈 ОБЩИЕ МЕТРИКИ ({len(closed)} сделок)")
+    print(f"\n📈 ОБЩИЕ МЕТРИКИ ({len(closed)} закрытых сделок)")
     print(f"{'─'*70}")
     print(f"  Выигрышных:       {len(wins)}")
     print(f"  Проигрышных:      {len(losses)}")
@@ -82,7 +101,7 @@ def analyze(all_passports):
     print(f"  Avg Loss:         {avg_loss:+.2f} USDT")
     print(f"  Avg P&L/trade:    {net_pnl/len(closed):+.2f} USDT")
 
-    # === РАЗБИВКА ПО ПРИЧИНЕ ВЫХОДА ===
+    # === РАЗБИВКА ПО ПРИЧИНЕ ВЫХОДА (только CLOSED) ===
     by_reason = defaultdict(list)
     for p in closed:
         reason = p.get("exit_reason") or "UNKNOWN"
@@ -98,7 +117,7 @@ def analyze(all_passports):
         pnl = sum(d.get("realized_pnl", 0) for d in deals)
         print(f"  {reason:<15} | {len(deals):>5} | {wr:>5.1f}% | {pnl:>+11.2f} USDT")
 
-    # === РАЗБИВКА ПО ИСТОЧНИКУ SL ===
+    # === РАЗБИВКА ПО ИСТОЧНИКУ SL (только CLOSED) ===
     by_sl_source = defaultdict(list)
     for p in closed:
         src = p.get("sl_source") or "unknown"
@@ -110,7 +129,7 @@ def analyze(all_passports):
         pnl = sum(d.get("realized_pnl", 0) for d in deals)
         print(f"  {src:<12} | {len(deals):>3} сделок | P&L: {pnl:+.2f} USDT")
 
-    # === ОНЛАЙН-ТАБЛО: MAE/MFE анализ ===
+    # === ОНЛАЙН-ТАБЛО: MAE/MFE анализ (только CLOSED) ===
     passports_with_live = [p for p in closed if p.get("live")]
     if passports_with_live:
         print(f"\n📡 КАЧЕСТВО ВХОДА (MAE/MFE из live-табло)")
@@ -122,7 +141,6 @@ def analyze(all_passports):
         if mfe_values:
             print(f"  Средний MFE (лучшее отклонение): {sum(mfe_values)/len(mfe_values):+.2f} USDT")
 
-        # Сколько раз достигали TP1/TP2
         tp1_hits = sum(1 for p in passports_with_live if p["live"].get("tp1_hit"))
         tp2_hits = sum(1 for p in passports_with_live if p["live"].get("tp2_hit"))
         sl_hits = sum(1 for p in passports_with_live if p["live"].get("sl_hit"))
@@ -133,7 +151,7 @@ def analyze(all_passports):
         print(f"    SL hit:   {sl_hits}/{len(passports_with_live)}")
         print(f"    BE hit:   {be_hits}/{len(passports_with_live)}")
 
-    # === ДЕТАЛИ ПО ИНСТРУМЕНТАМ ===
+    # === ДЕТАЛИ ПО ИНСТРУМЕНТАМ (только CLOSED) ===
     by_symbol = defaultdict(list)
     for p in closed:
         by_symbol[p.get("symbol", "UNKNOWN")].append(p)
@@ -194,7 +212,7 @@ def analyze(all_passports):
             pnl = d.get("realized_pnl", 0)
             print(f"    {emoji} {side:<5} | Entry: {entry:<10} | Exit: {exit_p:<10} | {reason:<8} | P&L: {pnl:+.2f} USDT")
 
-    # === СРАВНИТЕЛЬНАЯ ТАБЛИЦА ===
+    # === СРАВНИТЕЛЬНАЯ ТАБЛИЦА (только CLOSED) ===
     print(f"\n{'='*70}")
     print(f"📊 СРАВНИТЕЛЬНАЯ ТАБЛИЦА ПО ИНСТРУМЕНТАМ")
     print(f"{'='*70}")
