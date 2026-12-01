@@ -366,7 +366,7 @@ class PositionMonitor:
 
                 # ✅ Онлайн-табло: TP1 достигнут
                 passport.mark_hit("tp1")
-                passport.update_live(passport.tp1_price)                
+                passport.update_live(passport.tp1_price)
 
                 passport.add_event("EXCHANGE: TP1_FILLED",
                                 f"TP1 исполнен. P&L: {tp1_pnl:.2f}, комиссия: {tp1_comm:.4f}", source="UDS")
@@ -377,21 +377,36 @@ class PositionMonitor:
                     commission_rate = self.config.get("trading", {}).get("structure_validation", {}).get("commission_rate", 0.0004)
                     buffer_mult = self.config.get("trading", {}).get("structure_validation", {}).get("tp2_protection_buffer_mult", 3.0)
                     buffer = passport.entry_price * commission_rate * buffer_mult
-                    
+
+                    # ✅ FIX: получаем текущую цену для проверки trigger direction
+                    current_price = passport.live.get("current_price", 0)
+                    if current_price == 0:
+                        current_price = float(order_info.get("avgPrice", passport.tp1_price))
+
                     if passport.side == "LONG":
                         new_sl_price = passport.entry_price + buffer
+                        # Bybit требует trigger < current для LONG stop-sell (Falling)
+                        if new_sl_price >= current_price:
+                            new_sl_price = round(current_price * 0.9995, 5)
+                            passport.add_event("INFO: BE_SL_ADJUSTED",
+                                f"SL скорректирован: {new_sl_price:.4f} < current {current_price:.4f}")
                     else:
                         new_sl_price = passport.entry_price - buffer
+                        # Bybit требует trigger > current для SHORT stop-buy (Rising)
+                        if new_sl_price <= current_price:
+                            new_sl_price = round(current_price * 1.0005, 5)
+                            passport.add_event("INFO: BE_SL_ADJUSTED",
+                                f"SL скорректирован: {new_sl_price:.4f} > current {current_price:.4f}")
 
                     filled_tp1_qty = next(
-                        (o.get("qty", 0) for o in passport.orders 
-                        if o.get("type") == "LIMIT_TP1" and o.get("status") == "Filled"), 
+                        (o.get("qty", 0) for o in passport.orders
+                        if o.get("type") == "LIMIT_TP1" and o.get("status") == "Filled"),
                         0
                     )
-                    
+
                     # ✅ ИСПРАВЛЕНИЕ FLOATING POINT: Считаем остаток и округляем до шага биржи
                     min_step_map = {
-                        "SOLUSDT": 0.1, "LINKUSDT": 1.0, "ETHUSDT": 0.01, 
+                        "SOLUSDT": 0.1, "LINKUSDT": 1.0, "ETHUSDT": 0.01,
                         "BTCUSDT": 0.001, "BNBUSDT": 0.01, "AVAXUSDT": 0.1
                     }
                     min_step = min_step_map.get(passport.symbol, 0.01)
@@ -407,9 +422,9 @@ class PositionMonitor:
                             await self.om.rest.cancel_order(self.om.category, passport.symbol, old_sl["order_id"])
                             old_sl["status"] = "Cancelled"
                             passport.add_event("ACTION: SL_RESIZED", f"Старый SL ({old_sl['order_id']}) отменен для breakeven protect")
-                        
-                        trigger_dir = 1 if passport.side == "SHORT" else 2 
-                        
+
+                        trigger_dir = 1 if passport.side == "SHORT" else 2
+
                         new_sl_res = await self.om.rest.place_order(
                             category=self.om.category, symbol=passport.symbol,
                             side="Buy" if passport.side == "SHORT" else "Sell",
