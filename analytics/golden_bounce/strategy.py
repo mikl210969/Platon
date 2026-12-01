@@ -669,7 +669,11 @@ class GoldenBounceStrategy:
             min_notional_usd = self.config.get("trading", {}).get("risk", {}).get("min_notional_usd", 100.0)
 
             entry_price = levels["entry"]
-            risk_per_unit = levels["risk_per_unit"]
+            
+            # ✅ ИСПРАВЛЕНИЕ 1: Синхронизируем risk_per_unit с финальным расстоянием до SL, 
+            # чтобы размер позиции точно соответствовал целевому риску.
+            sl_dist = abs(entry_price - levels["sl"])
+            risk_per_unit = sl_dist
 
             if risk_per_unit <= 0 or entry_price <= 0:
                 logger.error(f"🚫 [{self.symbol}] Zero risk_per_unit or entry_price. Aborting.")
@@ -714,7 +718,6 @@ class GoldenBounceStrategy:
             logger.info(f"🛡️ [{self.symbol}] early_BE: {be_price:.4f} (offset={be_offset:.4f}, {early_be_fraction*100:.0f}% to TP1)")
 
             # ✅ R:R метрики (считаются до создания паспорта)
-            sl_dist = abs(entry_price - levels["sl"])
             rr_tp1 = abs(levels["tp1"] - entry_price) / sl_dist if sl_dist > 0 else 0.0
             rr_tp2 = abs(levels["tp2"] - entry_price) / sl_dist if sl_dist > 0 else 0.0
 
@@ -732,6 +735,9 @@ class GoldenBounceStrategy:
                 zone_volume=zone.peak_volume,
                 zone_atr=zone.atr_at_creation,
                 zone_created_at=zone.created_at.isoformat() if zone.created_at else None,
+                # ✅ ИСПРАВЛЕНИЕ 2: Передаем источник SL и цену границы кластера в паспорт
+                sl_source=levels.get("sl_source", "unknown"),
+                cluster_boundary_price=levels.get("cluster_boundary_price"),
             )
 
             tick_size_map = {"SOLUSDT": 0.01, "BTCUSDT": 0.1, "ETHUSDT": 0.01, "LINKUSDT": 0.001, "BNBUSDT": 0.1, "AVAXUSDT": 0.01, "XRPUSDT": 0.0001}
@@ -786,6 +792,7 @@ class GoldenBounceStrategy:
 
         except Exception as e:
             logger.error(f"🔥 [{self.symbol}] Critical error in _create_passport: {e}", exc_info=True)
+            
     async def _handle_wall_event(self, event: Dict[str, Any]):
         evt_type = event.get("event")
         price = event.get("price")
