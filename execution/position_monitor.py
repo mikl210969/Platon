@@ -50,6 +50,13 @@ class PositionMonitor:
     def _on_new_trade(self, passport: TradePassport):
         self.active_passports[passport.passport_id] = passport
         self._get_manager(passport)
+        
+        # ✅ FIX: Если паспорт пришёл от RECON (exchange_verified=True), сразу переводим в POSITION_OPEN
+        if passport.exchange_verified and passport.status == "IDLE":
+            self._safe_transition(passport, "POSITION_OPEN", 
+                                reason="recon confirmed position", source="RECON")
+            logger.info(f"🛰️ [{passport.passport_id}] RECON паспорт переведён в POSITION_OPEN")
+        
         logger.info(f"📋 [{passport.passport_id}] Паспорт добавлен в мониторинг")
 
     # ✅ ПУТЬ А: Метод для стратегии, чтобы проверить наличие позиции ДО создания паспорта
