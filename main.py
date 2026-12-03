@@ -141,6 +141,8 @@ async def main():
     # ✅ НОВОЕ: Синхронизация времени с сервером Bybit перед началом работы
     logger.info("⏱️ Синхронизация времени с сервером Bybit...")
     await rest.sync_time()
+    asyncio.create_task(rest.start_periodic_sync(interval_sec=300))
+    logger.info("⏱️ Запущена периодическая синхронизация времени (каждые 5 мин)")
 
     # ✅ ОБЩИЙ ORDER MANAGER И MONITOR
     om = OrderManager(rest, category="linear", event_bus=bus)

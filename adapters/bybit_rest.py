@@ -178,6 +178,21 @@ class BybitRestClient:
         result = await self._request("GET", "/v5/execution/list", params, signed=True)
         return result.get("list", [])
 
+    async def start_periodic_sync(self, interval_sec: int = 300):
+        """Фоновая задача: обновляет time_offset каждые 5 минут."""
+        import asyncio
+        import logging
+        logger = logging.getLogger("plato.bybit_rest")
+        
+        while True:
+            try:
+                await asyncio.sleep(interval_sec)
+                await self.sync_time()
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.warning(f"⚠️ Периодическая синхронизация времени не удалась: {e}")
+
     async def close(self):
         if self.session and not self.session.closed:
             await self.session.close()
