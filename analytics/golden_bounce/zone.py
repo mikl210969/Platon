@@ -53,7 +53,12 @@ class GBZone:
     absorption_score: float = 0.0
     cumulative_delta: float = 0.0
     delta_bounce_snapshot: float = 0.0
-    wall_touch_time: Optional[datetime] = None  # ✅ ШАГ 4: время фактического касания стены
+    wall_touch_time: Optional[datetime] = None
+
+    # ✅ Подтверждение отскока свечами
+    red_candles_below_wall: int = 0
+    last_low_below_wall: float = 0.0
+    bounce_confirmed_by_candles: bool = False
 
     ttl_seconds: float = 172800.0
     return_ttl_seconds: float = 3600.0
@@ -120,51 +125,105 @@ class GBZone:
         actual_distance = min(distance, max_distance_pct)
         return self.price - actual_distance if self.side == "bid" else self.price + actual_distance
 
-    def check_departure(self, current_price: float, atr_multiplier: float = 1.5, min_departure_atr_mult: float = 0.8) -> bool:
+    def check_bounce_candles(self, bar: Dict) -> bool:
+        """
+        Проверяет подтверждение отскока по свечам.
+        Требует: 2+ красные свечи подряд ниже стены с обновлением минимумов.
+        Если появляется зеленая свеча — счетчик сбрасывается.
+        """
         if self.status != ZoneStatus.CONFIRMED:
             return False
+        
+        # Для SHORT (ask): стена сверху, цена должна уйти вниз
+        if self.side == "ask":
+            # Свеча должна закрыться ниже стены
+            if bar["close"] >= self.price:
+                self.red_candles_below_wall = 0
+                self.last_low_below_wall = 0.0
+                return False
+            
+            # Проверяем цвет свечи (красная = закрытие ниже открытия)
+            if bar["close"] < bar["open"]:
+                # Проверяем обновление минимума (фитиль)
+                if self.last_low_below_wall == 0.0 or bar["low"] < self.last_low_below_wall:
+                    self.red_candles_below_wall += 1
+                    self.last_low_below_wall = bar["low"]
+                    
+                    if self.red_candles_below_wall >= 2:
+                        self.bounce_confirmed_by_candles = True
+                        return True
+                else:
+                    # Минимум не обновился — сброс
+                    self.red_candles_below_wall = 0
+                    self.last_low_below_wall = 0.0
+            else:
+                # Зеленая свеча — полный сброс
+                self.red_candles_below_wall = 0
+                self.last_low_below_wall = 0.0
+        
+        # Для LONG (bid): стена снизу, цена должна уйти вверх
+        else:
+            if bar["close"] <= self.price:
+                self.red_candles_below_wall = 0
+                self.last_low_below_wall = 0.0
+                return False
+            
+            if bar["close"] > bar["open"]:  # Зеленая свеча для LONG
+                if self.last_low_below_wall == 0.0 or bar["high"] > self.last_low_below_wall:
+                    self.red_candles_below_wall += 1
+                    self.last_low_below_wall = bar["high"]
+                    
+                    if self.red_candles_below_wall >= 2:
+                        self.bounce_confirmed_by_candles = True
+                        return True
+                else:
+                    self.red_candles_below_wall = 0
+                    self.last_low_below_wall = 0.0
+            else:
+                self.red_candles_below_wall = 0
+                self.last_low_below_wall = 0.0
+        
+        return False    
 
+    def check_departure(self, bar: Optional[Dict] = None, 
+                        min_departure_atr_mult: float = 0.8) -> bool:
+        """
+        Проверяет подтверждение отскока.
+        Если bar передан — проверяем свечи (боевой режим).
+        Если bar=None — проверяем расстояние (fallback для бэктеста).
+        """
+        if self.status != ZoneStatus.CONFIRMED:
+            return False
+        
+        # Если передана свеча — проверяем по свечам
+        if bar is not None:
+            if self.check_bounce_candles(bar):
+                self.departure_confirmed_at = datetime.now(timezone.utc)
+                self.high_price = self.price
+                self.delta_bounce_snapshot = self.cumulative_delta
+                logger.info(f"✅ [{self.symbol}] Отскок подтверждён свечами: {self.id} ({self.red_candles_below_wall} красных свечей)")
+                return True
+            return False
+        
+        # Fallback: проверка расстояния (для бэктеста без свечей)
         required_distance = min_departure_atr_mult * self.atr_at_creation
         max_distance_pct = self.price * 0.04
         actual_required = min(required_distance, max_distance_pct)
-
-        if self.side == "bid":
-            if current_price <= self.price:
-                self.bounce_start_time = None
-                self.bounce_confirmed = False
-                return False
-            current_distance = current_price - self.price
-            if self.extreme_price is None or current_price > self.extreme_price:
-                self.extreme_price = current_price
-            if self.bounce_start_time is None:
-                self.bounce_start_time = datetime.now(timezone.utc)
-        else:
-            if current_price >= self.price:
-                self.bounce_start_time = None
-                self.bounce_confirmed = False
-                return False
-            current_distance = self.price - current_price
-            if self.extreme_price is None or current_price < self.extreme_price:
-                self.extreme_price = current_price
-            if self.bounce_start_time is None:
-                self.bounce_start_time = datetime.now(timezone.utc)
-
-        elapsed = 0.0
-        if self.bounce_start_time is not None:
-            elapsed = (datetime.now(timezone.utc) - self.bounce_start_time).total_seconds()
-            if elapsed >= 600:
-                self.bounce_confirmed = True
         
-        if current_distance >= actual_required and self.bounce_confirmed:
-            self.departure_threshold = current_price
-            self.status = ZoneStatus.DEPARTED
+        if self.extreme_price is None:
+            return False
+        
+        if self.side == "ask":  # SHORT: extreme_price — это минимум
+            current_distance = self.price - self.extreme_price
+        else:  # LONG: extreme_price — это максимум
+            current_distance = self.extreme_price - self.price
+        
+        if current_distance >= actual_required:
             self.departure_confirmed_at = datetime.now(timezone.utc)
             self.high_price = self.price
-            # ✅ ШАГ 1: Фиксируем дельту именно в момент подтверждения отскока
-            self.delta_bounce_snapshot = self.cumulative_delta 
-            logger.info(f"✅ [{self.symbol}] ZONE {self.id} DEPARTED: price={self.price:.2f}, extreme={self.extreme_price:.2f}, dist={current_distance:.2f}, bounce_time={elapsed:.0f}s, delta_snapshot={self.delta_bounce_snapshot:.2f}")
+            self.delta_bounce_snapshot = self.cumulative_delta
             return True
-
+        
         return False
 
     def check_return(self, current_price: float, tick_size: float = 0.01) -> bool:

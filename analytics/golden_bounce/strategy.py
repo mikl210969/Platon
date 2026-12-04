@@ -220,6 +220,14 @@ class GoldenBounceStrategy:
                 "close": price
             })
             self._current_bar_time_ms = bar_time_ms
+            
+            # ✅ Проверяем отскок для всех зон при формировании новой свечи
+            for zone in self.active_zones:
+                if zone.status == ZoneStatus.CONFIRMED:
+                    if zone.check_departure(self.bar_history[-1], self.min_departure_atr_mult):
+                        dept = abs(zone.price - (zone.extreme_price or zone.price))
+                        logger.info(f"📉 [{self.symbol}] ZONE DEPARTED: {zone.id} ({zone.trade_side}) @ {zone.price} | Extreme: {zone.extreme_price} | Dept: {dept:.2f}")
+                        zone.status = ZoneStatus.DEPARTED
         else:
             last = self.bar_history[-1]
             last["high"] = max(last["high"], price)
@@ -375,9 +383,14 @@ class GoldenBounceStrategy:
                 continue
 
             if zone.status == ZoneStatus.CONFIRMED:
-                if zone.check_departure(current_price, k_retracement, self.min_departure_atr_mult):
-                    dept = abs(zone.price - (zone.extreme_price or zone.price))
-                    logger.info(f"📉 [{self.symbol}] ZONE DEPARTED: {zone.id} ({zone.trade_side}) @ {zone.price} | Extreme: {zone.extreme_price} | Dept: {dept:.2f}")
+                # Отскок подтверждается свечами в _update_bar_history.
+                # Здесь только обновляем extreme_price для fallback-логики.
+                if zone.side == "ask":
+                    if zone.extreme_price is None or current_price < zone.extreme_price:
+                        zone.extreme_price = current_price
+                else:
+                    if zone.extreme_price is None or current_price > zone.extreme_price:
+                        zone.extreme_price = current_price
 
             elif zone.status == ZoneStatus.DEPARTED:
                 if zone.is_return_expired(now):
