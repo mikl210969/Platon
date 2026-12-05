@@ -135,13 +135,13 @@ async def main():
     rest_url = "https://api-demo.bybit.com" if use_demo else "https://api-testnet.bybit.com"
     ws_url = "wss://stream-demo.bybit.com/v5/private" if use_demo else "wss://stream-testnet.bybit.com/v5/private"
 
-    rest = BybitRestClient(api_key, api_secret, rest_url)
+    rest = BybitRestClient(api_key, api_secret, rest_url, recv_window=20000)
     uds = BybitPrivateWSClient(api_key, api_secret, ws_url, bus)
     
     # ✅ НОВОЕ: Синхронизация времени с сервером Bybit перед началом работы
     logger.info("⏱️ Синхронизация времени с сервером Bybit...")
     await rest.sync_time()
-    asyncio.create_task(rest.start_periodic_sync(interval_sec=300))
+    asyncio.create_task(rest.start_periodic_sync(interval_sec=30))
     logger.info("⏱️ Запущена периодическая синхронизация времени (каждые 5 мин)")
 
     # ✅ ОБЩИЙ ORDER MANAGER И MONITOR
