@@ -1,6 +1,6 @@
 # Конфигурация платформы PLATO V2
-# Версия: Golden Bounce & Retest (v3.4 Cluster SL + Aggressive Entry)
-# Обновлено: пороги стен по бэктесту + entry_offset_ticks=6 + оживлён max_distance_atr_mult
+# Версия: Golden Bounce & Retest (v3.4 Cluster SL + Tight Entry)
+# Обновлено: entry_offset_ticks=1, entry_order_ttl_sec=60
 
 bybit:
   use_testnet: false
@@ -82,7 +82,7 @@ trading:
         min_rr_ratio: 1.0
         risk_slippage_mult: 1.2
         fee_rate: 0.0004
-        entry_offset_ticks: 6
+        entry_offset_ticks: 1
 
       session_multipliers:
         asian_night: { k_wall: 2.5, k_atr_sl_buffer: 1.0, k_atr_retracement: 1.2, k_delta: 0.8 }
@@ -104,7 +104,7 @@ trading:
         max_zone_age_sec: 172800
         max_passports_per_hour: 10
         max_zones_per_hour: 60
-        entry_order_ttl_sec: 600
+        entry_order_ttl_sec: 60
         min_departure_atr_mult: 0.8
         wall_broken_atr_mult: 0.1
 
@@ -133,7 +133,7 @@ instruments:
   BTCUSDT:
     enabled: true
     min_wall_value_usd: 30000
-    min_cluster_volume_usd: 3000  # было 15000
+    min_cluster_volume_usd: 3000
   XRPUSDT:
     enabled: true
     min_wall_value_usd: 10000
