@@ -401,21 +401,36 @@ class GoldenBounceStrategy:
                     tick_size = tick_size_map.get(self.symbol, 0.01)
                     
                     if zone.check_return(current_price, tick_size):
+                        # ✅ ПРОВЕРКА: цена должна быть в пределах 2 тиков от стены
+                        max_entry_offset = tick_size * 2
+                        if abs(current_price - zone.high_price) > max_entry_offset:
+                            distance_ticks = abs(current_price - zone.high_price) / tick_size
+                            logger.info(f"⚠️ [{self.symbol}] Цена {current_price} дальше {distance_ticks:.1f} тиков от стены {zone.high_price}, пропускаем")
+                            self._log_autopsy("SIGNAL_REJECTED", {
+                                "zone_id": zone.id,
+                                "reason": "price_too_far_from_wall",
+                                "current_price": current_price,
+                                "wall_price": zone.high_price,
+                                "distance_ticks": round(distance_ticks, 1),
+                                "max_allowed_ticks": 2
+                            })
+                            continue  # не меняем статус, ждем следующего тика
+                        
                         return_bars = zone.calculate_return_bars()
                         logger.info(f"🔄 [{self.symbol}] ZONE RETURNING: {zone.id} ({zone.trade_side}) @ {zone.price} | "
-                                  f"return_bars={return_bars} | CumDelta: {zone.cumulative_delta:.2f}")
+                                f"return_bars={return_bars} | CumDelta: {zone.cumulative_delta:.2f}")
                         await self._evaluate_signal(zone, current_price)
                         zone.status = ZoneStatus.SIGNAL_READY
 
-        self.active_zones = [z for z in self.active_zones if z.status != ZoneStatus.INVALIDATED]
+            self.active_zones = [z for z in self.active_zones if z.status != ZoneStatus.INVALIDATED]
 
-        try:
-            from execution.passport_manager import is_terminal
-            for zid in [k for k, p in self._pending_entries.items() if is_terminal(getattr(p, "status", "CLOSED"))]:
-                del self._pending_entries[zid]
-        except Exception: pass
+            try:
+                from execution.passport_manager import is_terminal
+                for zid in [k for k, p in self._pending_entries.items() if is_terminal(getattr(p, "status", "CLOSED"))]:
+                    del self._pending_entries[zid]
+            except Exception: pass
 
-        self._save_active_zones()
+            self._save_active_zones()
 
     def _check_instrument_filter(self, zone: GBZone) -> bool:
         instr_filter = self.instrument_filters.get(self.symbol)
