@@ -397,30 +397,49 @@ class GoldenBounceStrategy:
                     await self._invalidate_zone(zone, "RETURN_TIMEOUT")
                 else:
                     # ✅ Передаем tick_size для расчета адаптивного коридора
-                    tick_size_map = {"SOLUSDT": 0.01, "BTCUSDT": 0.1, "ETHUSDT": 0.01, "LINKUSDT": 0.001, "BNBUSDT": 0.1, "AVAXUSDT": 0.01, "XRPUSDT": 0.0001}
+                    tick_size_map = {"SOLUSDT": 0.01, "BTCUSDT": 0.1, "ETHUSDT": 0.01, 
+                                    "LINKUSDT": 0.001, "BNBUSDT": 0.1, "AVAXUSDT": 0.01, "XRPUSDT": 0.0001}
                     tick_size = tick_size_map.get(self.symbol, 0.01)
                     
-                    if zone.check_return(current_price, tick_size):
-                        # ✅ ПРОВЕРКА: цена должна быть в пределах 2 тиков от стены
-                        max_entry_offset = tick_size * 2
-                        if abs(current_price - zone.high_price) > max_entry_offset:
-                            distance_ticks = abs(current_price - zone.high_price) / tick_size
-                            logger.info(f"⚠️ [{self.symbol}] Цена {current_price} дальше {distance_ticks:.1f} тиков от стены {zone.high_price}, пропускаем")
-                            self._log_autopsy("SIGNAL_REJECTED", {
-                                "zone_id": zone.id,
-                                "reason": "price_too_far_from_wall",
-                                "current_price": current_price,
-                                "wall_price": zone.high_price,
-                                "distance_ticks": round(distance_ticks, 1),
-                                "max_allowed_ticks": 2
-                            })
-                            continue  # не меняем статус, ждем следующего тика
-                        
-                        return_bars = zone.calculate_return_bars()
-                        logger.info(f"🔄 [{self.symbol}] ZONE RETURNING: {zone.id} ({zone.trade_side}) @ {zone.price} | "
-                                f"return_bars={return_bars} | CumDelta: {zone.cumulative_delta:.2f}")
-                        await self._evaluate_signal(zone, current_price)
-                        zone.status = ZoneStatus.SIGNAL_READY
+                    # ✅ ПРОВЕРКА 1: цена должна быть в коридоре (без смены статуса)
+                    atr_tolerance = zone.atr_at_creation * 0.05
+                    min_tolerance = tick_size * 10
+                    return_tolerance = max(atr_tolerance, min_tolerance)
+                    
+                    in_corridor = (zone.high_price - return_tolerance) <= current_price <= (zone.high_price + return_tolerance)
+                    
+                    if not in_corridor:
+                        continue  # цена не в коридоре, пропускаем
+                    
+                    # ✅ ПРОВЕРКА 2: цена должна быть в пределах 3 тиков от стены
+                    max_entry_offset = tick_size * 3  # offset(2) + 1 допуск
+                    if abs(current_price - zone.high_price) > max_entry_offset:
+                        distance_ticks = abs(current_price - zone.high_price) / tick_size
+                        logger.info(f"⚠️ [{self.symbol}] Цена {current_price} дальше {distance_ticks:.1f} тиков от стены {zone.high_price}, пропускаем")
+                        self._log_autopsy("SIGNAL_REJECTED", {
+                            "zone_id": zone.id,
+                            "reason": "price_too_far_from_wall",
+                            "current_price": current_price,
+                            "wall_price": zone.high_price,
+                            "distance_ticks": round(distance_ticks, 1),
+                            "max_allowed_ticks": 3
+                        })
+                        continue  # не меняем статус, ждем следующего тика
+                    
+                    # ✅ ПРОВЕРКА 3: теперь меняем статус и фиксируем время
+                    zone.status = ZoneStatus.RETURNING
+                    zone.corridor_entry_time = now  # время входа в коридор
+                    
+                    # Фиксируем время касания стены (в пределах 1 тика)
+                    if abs(current_price - zone.high_price) <= tick_size:
+                        if zone.wall_touch_time is None:
+                            zone.wall_touch_time = now
+                    
+                    return_bars = zone.calculate_return_bars()
+                    logger.info(f"🔄 [{self.symbol}] ZONE RETURNING: {zone.id} ({zone.trade_side}) @ {zone.price} | "
+                            f"return_bars={return_bars} | CumDelta: {zone.cumulative_delta:.2f}")
+                    await self._evaluate_signal(zone, current_price)
+                    zone.status = ZoneStatus.SIGNAL_READY
 
             self.active_zones = [z for z in self.active_zones if z.status != ZoneStatus.INVALIDATED]
 

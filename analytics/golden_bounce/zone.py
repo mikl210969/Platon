@@ -54,6 +54,7 @@ class GBZone:
     cumulative_delta: float = 0.0
     delta_bounce_snapshot: float = 0.0
     wall_touch_time: Optional[datetime] = None
+    corridor_entry_time: Optional[datetime] = None  # ✅ время входа в коридор
 
     # ✅ Подтверждение отскока свечами
     red_candles_below_wall: int = 0
@@ -226,40 +227,16 @@ class GBZone:
         
         return False
 
-    def check_return(self, current_price: float, tick_size: float = 0.01) -> bool:
-        """Проверяет возврат. Коридор на основе ATR. Фиксирует время касания стены."""
-        if self.status != ZoneStatus.DEPARTED or self.high_price is None:
-            return False
-
-        now = datetime.now(timezone.utc)
-        if self._last_return_check and (now - self._last_return_check).total_seconds() < 2:
-            return False
-        self._last_return_check = now
-
-        # ✅ ШАГ 2: Адаптивный коридор (5% от ATR, но не меньше 10 тиков)
-        atr_tolerance = self.atr_at_creation * 0.05
-        min_tolerance = tick_size * 10
-        return_tolerance = max(atr_tolerance, min_tolerance)
-
-        in_corridor = (self.high_price - return_tolerance) <= current_price <= (self.high_price + return_tolerance)
-
-        if in_corridor:
-            # ✅ ИСПРАВЛЕНИЕ: фиксируем время входа в коридор (а не касания стены)
-            if self.wall_touch_time is None:
-                self.wall_touch_time = now
-
-            self.status = ZoneStatus.RETURNING
-            logger.info(f"🔄 [{self.symbol}] ZONE {self.id} RETURNING: price={current_price:.2f}, wall={self.high_price:.2f}, corridor={return_tolerance:.4f}, touch_time={self.wall_touch_time}")
-            return True
-
-        return False
-
     def calculate_return_bars(self) -> Optional[int]:
-        """Считает бары возврата от момента фактического касания стены, а не от входа в коридор."""
-        if self.wall_touch_time is None or self.departure_confirmed_at is None:
+        """Считает бары возврата от момента касания стены (wall_touch_time)."""
+        # Если касания стены не было — используем время входа в коридор
+        touch_time = self.wall_touch_time or getattr(self, 'corridor_entry_time', None)
+        
+        if touch_time is None or self.departure_confirmed_at is None:
             return None
-        seconds = (self.wall_touch_time - self.departure_confirmed_at).total_seconds()
-        return int(seconds / 300)  # 5-минутные бары    
+        
+        seconds = (touch_time - self.departure_confirmed_at).total_seconds()
+        return int(seconds / 300)  # 5-минутные бары
 
     def update_cumulative_delta(self, signed_delta: float):
         self.cumulative_delta += signed_delta
