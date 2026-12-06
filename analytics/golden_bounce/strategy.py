@@ -1,5 +1,5 @@
 """
-Golden Bounce Strategy.
+Golden Bounce Strategy2132.
 Версия: v3.4 (Шаг 1). Мультивалютная, USDT-ориентированный риск, Swing SL, early_BE, 
 инструмент-специфичные фильтры + подготовка к кластерному SL.
 """
