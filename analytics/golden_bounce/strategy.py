@@ -108,7 +108,75 @@ class GoldenBounceStrategy:
         self.bus.subscribe(f"PUBLIC:ORDERBOOK:{symbol}", self._on_orderbook)
         self.bus.subscribe("ORDER:TIMER_CANCELLED", self._on_timer_cancelled)
 
+        # ✅ ЗАГРУЗКА ЗОН ПРИ СТАРТЕ
+        self._load_active_zones()
+
         logger.info(f"✨ [{self.symbol}] GoldenBounceStrategy initialized (v3.4 Cluster SL + Opposite Cluster Check)")
+
+
+    def _load_active_zones(self):
+        """Загружает активные зоны из файла при старте."""
+        try:
+            import json
+            from pathlib import Path
+            from datetime import datetime, timezone
+            from analytics.golden_bounce.zone import ZoneStatus
+            
+            zones_file = Path("data") / f"active_zones_{self.symbol}.json"
+            if not zones_file.exists():
+                return
+            
+            with open(zones_file, "r", encoding="utf-8") as f:
+                zones_data = json.load(f)
+            
+            if not zones_data:
+                return
+            
+            ttl_seconds = 172800.0  # 48 часов
+            now = datetime.now(timezone.utc)
+            loaded = 0
+            
+            for z_data in zones_data:
+                try:
+                    created_at = datetime.fromisoformat(z_data["timestamp"].replace("+00:00", "+0000"))
+                    if created_at.tzinfo is None:
+                        created_at = created_at.replace(tzinfo=timezone.utc)
+                    
+                    if (now - created_at).total_seconds() > ttl_seconds:
+                        continue
+                    
+                    zone_side = "bid" if z_data.get("side", "LONG") == "LONG" else "ask"
+                    
+                    zone = GBZone(
+                        symbol=self.symbol,
+                        price=float(z_data["price"]),
+                        side=zone_side,
+                        created_at=created_at,
+                        atr_at_creation=self._get_current_atr() or 0.01,
+                        peak_volume=float(z_data.get("volume", 0)),
+                        id=z_data["id"],
+                    )
+                    
+                    zone.status = ZoneStatus(z_data.get("state", "CONFIRMED"))
+                    
+                    if z_data.get("min_price_after"):
+                        zone.extreme_price = float(z_data["min_price_after"])
+                    elif z_data.get("max_price_after"):
+                        zone.extreme_price = float(z_data["max_price_after"])
+                    
+                    zone.cumulative_delta = float(z_data.get("cumulative_delta", 0.0))
+                    
+                    self.active_zones.append(zone)
+                    loaded += 1
+                    
+                except Exception as e:
+                    logger.debug(f"⚠️ [{self.symbol}] Пропуск зоны {z_data.get('id')}: {e}")
+            
+            if loaded > 0:
+                logger.info(f"📦 [{self.symbol}] Загружено {loaded} зон из файла")
+            
+        except Exception as e:
+            logger.error(f"❌ [{self.symbol}] Ошибка загрузки зон: {e}")
 
     def _get_current_session(self) -> str:
         hour = datetime.now(timezone.utc).hour
@@ -200,7 +268,12 @@ class GoldenBounceStrategy:
                 "max_price_after": z.extreme_price if z.side == "ask" else None,
                 "cumulative_delta": round(z.cumulative_delta, 2),
                 "return_bars": z.calculate_return_bars(),
-                "return_delta": round(z.calculate_return_delta(), 2)
+                "return_delta": round(z.calculate_return_delta(), 2),
+                # ✅ Диагностика отскока
+                "red_candles_below_wall": z.red_candles_below_wall,
+                "bounce_confirmed_by_candles": z.bounce_confirmed_by_candles,
+                "corridor_entry_time": z.corridor_entry_time.isoformat() if z.corridor_entry_time else None,
+                "wall_touch_time": z.wall_touch_time.isoformat() if z.wall_touch_time else None,
             } for z in self.active_zones]
             with open(zones_file, "w", encoding="utf-8") as f: json.dump(zones_data, f, indent=2, ensure_ascii=False, default=str)
         except Exception as e: logger.error(f"Ошибка записи active_zones: {e}")
@@ -221,6 +294,9 @@ class GoldenBounceStrategy:
             })
             self._current_bar_time_ms = bar_time_ms
             
+            # ✅ ЛОГ: новая свеча сформирована
+            logger.debug(f"📊 [{self.symbol}] Новая свеча: time={datetime.fromtimestamp(bar_time_ms/1000, tz=timezone.utc)}, price={price}, зон={len(self.active_zones)}")
+            
             # ✅ Проверяем отскок для всех зон при формировании новой свечи
             for zone in self.active_zones:
                 if zone.status == ZoneStatus.CONFIRMED:
@@ -228,6 +304,9 @@ class GoldenBounceStrategy:
                         dept = abs(zone.price - (zone.extreme_price or zone.price))
                         logger.info(f"📉 [{self.symbol}] ZONE DEPARTED: {zone.id} ({zone.trade_side}) @ {zone.price} | Extreme: {zone.extreme_price} | Dept: {dept:.2f}")
                         zone.status = ZoneStatus.DEPARTED
+                    else:
+                        # ✅ ЛОГ: отскок не подтверждён
+                        logger.debug(f"⏳ [{self.symbol}] Zone {zone.id} ({zone.trade_side}) @ {zone.price}: отскок не подтверждён (red_candles={zone.red_candles_below_wall})")
         else:
             last = self.bar_history[-1]
             last["high"] = max(last["high"], price)
@@ -243,41 +322,77 @@ class GoldenBounceStrategy:
 
     async def _on_trade_tape(self, trades: List[Dict]):
         try:
+            # ✅ Счётчик вызовов для диагностики
+            if not hasattr(self, '_tap_call_count'):
+                self._tap_call_count = 0
+            self._tap_call_count += 1
+            
+            # Логируем первые 5 вызовов для диагностики
+            if self._tap_call_count <= 5:
+                logger.debug(f"📡 [{self.symbol}] _on_trade_tape вызван #{self._tap_call_count}")
+                logger.debug(f"   Тип trades: {type(trades)}")
+                logger.debug(f"   Длина trades: {len(trades) if hasattr(trades, '__len__') else 'N/A'}")
+                logger.debug(f"   Активных зон: {len(self.active_zones)}")
+                
+                if len(trades) > 0 and self._tap_call_count <= 2:
+                    first_trade = trades[0] if isinstance(trades, list) else trades
+                    logger.debug(f"   Первый трейд: {first_trade}")
+                    logger.debug(f"   Ключи первого трейда: {list(first_trade.keys()) if isinstance(first_trade, dict) else 'N/A'}")
+            
             now = datetime.now(timezone.utc)
             cutoff = now - timedelta(seconds=self.delta_window_sec)
             cutoff_short = now - timedelta(seconds=self.delta_short_window_sec)
 
+            processed = 0
+            skipped_ts = 0
+            skipped_side = 0
+            
             for t in trades:
                 ts_ms = t.get("T", 0)
-                if ts_ms <= 0: continue
+                if ts_ms <= 0: 
+                    skipped_ts += 1
+                    continue
+                
                 trade_ts = datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc)
                 side = t.get("S", "")
                 qty = float(t.get("v", 0) or t.get("qty", 0) or 0.0)
                 price = float(t.get("p", 0) or t.get("price", 0) or 0.0)
                 
-                if side == "Buy": signed_delta = qty
-                elif side == "Sell": signed_delta = -qty
-                else: continue
+                if side == "Buy": 
+                    signed_delta = qty
+                elif side == "Sell": 
+                    signed_delta = -qty
+                else: 
+                    skipped_side += 1
+                    continue
 
                 self._update_bar_history(ts_ms, price)
-
                 self.delta_buffer.append((trade_ts, signed_delta))
+                
                 for zone in self.active_zones:
                     if zone.status != ZoneStatus.INVALIDATED:
                         zone.update_cumulative_delta(signed_delta)
                         if zone.status in (ZoneStatus.DEPARTED, ZoneStatus.RETURNING):
                             zone.delta_pullback += signed_delta
+                
+                processed += 1
 
             self.delta_buffer = [(ts, d) for ts, d in self.delta_buffer if ts >= cutoff]
 
             for zone in self.active_zones:
-                if zone.status not in (ZoneStatus.DEPARTED, ZoneStatus.RETURNING): continue
+                if zone.status not in (ZoneStatus.DEPARTED, ZoneStatus.RETURNING): 
+                    continue
                 net_60 = sum(d for _, d in self.delta_buffer)
                 gross_60 = sum(abs(d) for _, d in self.delta_buffer)
                 net_15 = sum(d for ts, d in self.delta_buffer if ts >= cutoff_short)
                 zone.update_delta_metrics(net_60, net_15, gross_60)
+            
+            # Статистика каждые 10 вызовов
+            if self._tap_call_count % 10 == 0:
+                logger.debug(f"📊 [{self.symbol}] Статистика _on_trade_tape: обработано={processed}, пропущено(ts)={skipped_ts}, пропущено(side)={skipped_side}")
+                    
         except Exception as e:
-            logger.error(f"[{self.symbol}] Error in _on_trade_tape: {e}", exc_info=True)
+            logger.error(f"❌ [{self.symbol}] Ошибка в _on_trade_tape: {e}", exc_info=True)
 
     async def _on_orderbook(self, snapshot: Dict[str, Any]):
         try:

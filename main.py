@@ -23,8 +23,8 @@ from analytics.market_buffer import MarketBuffer
 from execution.order_manager import OrderManager
 from execution.position_monitor import PositionMonitor
 from execution.passport_storage import PassportStorage
-from execution.recon_engine import ReconciliationEngine  # V2
-from execution.passport_manager import is_terminal  # ✅ для фильтрации паспортов при загрузке
+from execution.recon_engine import ReconciliationEngine
+from execution.passport_manager import is_terminal
 
 from datetime import datetime
 from execution.passport import TradePassport, SignalSource
@@ -100,6 +100,60 @@ async def signal_generator(rest, om, monitor, storage, interval_seconds: int = 1
         await asyncio.sleep(interval_seconds)
 
 
+async def _event_bus_diagnostics(bus: EventBus, interval_sec: int = 60):
+    """Периодическая диагностика шины событий."""
+    while True:
+        await asyncio.sleep(interval_sec)
+        log = bus.get_log()
+        
+        tap_events = 0
+        orderbook_events = 0
+        trade_events = 0
+        kline_events = 0
+        other_events = 0
+        
+        for entry in log:
+            event_name = entry.get("event", "")
+            if "EVENT:TAP" in event_name:
+                tap_events += 1
+            elif "PUBLIC:ORDERBOOK" in event_name:
+                orderbook_events += 1
+            elif "PUBLIC:TRADES" in event_name:
+                trade_events += 1
+            elif "PUBLIC:KLINE" in event_name:
+                kline_events += 1
+            else:
+                other_events += 1
+        
+        print(f"\n{'='*60}")
+        print(f"📊 ДИАГНОСТИКА EVENT_BUS (всего событий: {len(log)})")
+        print(f"   EVENT:TAP:*        = {tap_events}")
+        print(f"   PUBLIC:ORDERBOOK:* = {orderbook_events}")
+        print(f"   PUBLIC:TRADES:*    = {trade_events}")
+        print(f"   PUBLIC:KLINE:*     = {kline_events}")
+        print(f"   Другие             = {other_events}")
+        
+        tap_entries = [e for e in log[-200:] if "EVENT:TAP" in e.get("event", "")]
+        if tap_entries:
+            print(f"   ✅ Последние TAP: {len(tap_entries)}")
+            for e in tap_entries[-3:]:
+                data = e.get("data")
+                subs = e.get("subscribers", 0)
+                if isinstance(data, list):
+                    print(f"      - {e['event']}: список из {len(data)} трейдов, подписчиков={subs}")
+                else:
+                    print(f"      - {e['event']}: {type(data).__name__}, подписчиков={subs}")
+        else:
+            print(f"   ⚠️  Событий EVENT:TAP НЕ НАЙДЕНО")
+        
+        all_events = bus.get_all_event_names()
+        print(f"\n   📋 Подписки в шине ({len(all_events)} событий):")
+        for evt in sorted(all_events):
+            count = bus.get_subscribers_count(evt)
+            print(f"      {evt}: {count} подписчиков")
+        print(f"{'='*60}\n")
+
+
 async def main():
     config = Config("config.yaml")
     logger = setup_logger("plato", "plato.log", config.get("logging.level", "INFO"))
@@ -131,24 +185,20 @@ async def main():
     bus = EventBus()
     storage = PassportStorage("data/passports")
 
-    # ✅ 2. ИСПОЛЬЗУЕМ БЕЗОПАСНЫЕ ПЕРЕМЕННЫЕ
     rest_url = "https://api-demo.bybit.com" if use_demo else "https://api-testnet.bybit.com"
     ws_url = "wss://stream-demo.bybit.com/v5/private" if use_demo else "wss://stream-testnet.bybit.com/v5/private"
 
     rest = BybitRestClient(api_key, api_secret, rest_url, recv_window=20000)
     uds = BybitPrivateWSClient(api_key, api_secret, ws_url, bus)
     
-    # ✅ НОВОЕ: Синхронизация времени с сервером Bybit перед началом работы
     logger.info("⏱️ Синхронизация времени с сервером Bybit...")
     await rest.sync_time()
     asyncio.create_task(rest.start_periodic_sync(interval_sec=30))
     logger.info("⏱️ Запущена периодическая синхронизация времени (каждые 5 мин)")
 
-    # ✅ ОБЩИЙ ORDER MANAGER И MONITOR
     om = OrderManager(rest, category="linear", event_bus=bus)
     monitor = PositionMonitor(config, bus, om, storage)
 
-    # ✅ V3.1: ЗАГРУЗКА АКТИВНЫХ ПАСПОРТОВ ПРИ СТАРТЕ (recovery после рестарта)
     try:
         loaded_passports = storage.load_all()
         recovered = 0
@@ -164,7 +214,6 @@ async def main():
     except Exception as e:
         logger.error(f"❌ Ошибка загрузки паспортов при старте: {e}", exc_info=True)
 
-    # ✅ МУЛЬТИВАЛЮТНОСТЬ: Получаем список активных символов
     symbols = config.get("trading.symbols", ["SOLUSDT"])
     instruments_cfg = config.get("instruments", {})
     
@@ -179,7 +228,6 @@ async def main():
         
     logger.info(f" Активные инструменты: {', '.join(active_symbols)}")
 
-    # ✅ СОЗДАЕМ ПУБЛИЧНЫЕ КОМПОНЕНТЫ ДЛЯ КАЖДОГО СИМВОЛА
     public_ws_clients = []
     market_buffers = {}
     
@@ -192,7 +240,6 @@ async def main():
         
         logger.info(f"📡 Подписка на публичные данные: {symbol}")
 
-    # V2: Reconciliation Engine
     recons = []
     for symbol in active_symbols:
         recon = ReconciliationEngine(
@@ -215,6 +262,48 @@ async def main():
         
         public_ws_tasks = [asyncio.create_task(ws.connect()) for ws in public_ws_clients]
 
+        # ✅ СТРАТЕГИИ СОЗДАЁМ ПЕРВЫМИ (подписываются на события ДО старта MarketBuffer)
+        from analytics.statistics_engine import StatisticsEngine
+        from analytics.golden_bounce.strategy import GoldenBounceStrategy
+
+        shadow_mode = config.get("system.shadow_mode", True)
+        
+        stats_engines = {}
+        strategies = {}
+        
+        for symbol in active_symbols:
+            stats_engine = StatisticsEngine(
+                event_bus=bus, 
+                window_size=100, 
+                min_observations=60,
+                symbol=symbol
+            )
+            stats_engines[symbol] = stats_engine
+        
+        for symbol in active_symbols:
+            try:
+                gb_strategy = GoldenBounceStrategy(
+                    event_bus=bus,
+                    order_manager=om,
+                    passport_storage=storage,
+                    position_monitor=monitor,
+                    market_buffer=market_buffers.get(symbol),
+                    config=config,
+                    symbol=symbol
+                )
+                strategies[symbol] = gb_strategy
+                
+                if shadow_mode:
+                    logger.info(f"👻 [{symbol}] GoldenBounceStrategy работает в ТЕНЕВОМ режиме")
+                else:
+                    logger.info(f"🎯 [{symbol}] GoldenBounceStrategy работает в БОЕВОМ режиме")
+                
+                logger.info(f"✅ [{symbol}] Стратегия создана, active_zones={len(gb_strategy.active_zones)}")
+                    
+            except Exception as e:
+                logger.error(f"❌ [{symbol}] Критическая ошибка инициализации GoldenBounceStrategy: {e}", exc_info=True)
+
+        # ✅ ТЕПЕРЬ запускаем MarketBuffer (стратегии уже подписаны)
         for symbol, mb in market_buffers.items():
             await mb.bootstrap_atr(rest, "spot", symbol)
             await mb.start()
@@ -248,45 +337,9 @@ async def main():
         signal.signal(signal.SIGTERM, signal_handler)
 
         logger.info("✅ Платформа работает. Сбор публичных данных активен.")
-        logger.info("💡 Смотри в логе блоки '🔍 [MarketBuffer]' каждые 30 сек")
 
-        # ✅ ЗАПУСК ЕДИНСТВЕННОЙ АКТИВНОЙ СТРАТЕГИИ (GOLDEN BOUNCE)
-        from analytics.statistics_engine import StatisticsEngine
-        from analytics.golden_bounce.strategy import GoldenBounceStrategy
-
-        shadow_mode = config.get("system.shadow_mode", True)
-        
-        stats_engines = {}
-        for symbol in active_symbols:
-            stats_engine = StatisticsEngine(
-                event_bus=bus, 
-                window_size=100, 
-                min_observations=60,
-                symbol=symbol
-            )
-            stats_engines[symbol] = stats_engine
-        
-        strategies = {}
-        for symbol in active_symbols:
-            try:
-                gb_strategy = GoldenBounceStrategy(
-                    event_bus=bus,
-                    order_manager=om,
-                    passport_storage=storage,
-                    position_monitor=monitor,
-                    market_buffer=market_buffers.get(symbol),
-                    config=config,
-                    symbol=symbol
-                )
-                strategies[symbol] = gb_strategy
-                
-                if shadow_mode:
-                    logger.info(f"👻 [{symbol}] GoldenBounceStrategy работает в ТЕНЕВОМ режиме")
-                else:
-                    logger.info(f"🎯 [{symbol}] GoldenBounceStrategy работает в БОЕВОМ режиме")
-                    
-            except Exception as e:
-                logger.error(f"❌ [{symbol}] Критическая ошибка инициализации GoldenBounceStrategy: {e}", exc_info=True)
+        asyncio.create_task(_event_bus_diagnostics(bus, interval_sec=60))
+        logger.info("🔍 Запущена диагностика EVENT_BUS (вывод в консоль каждые 60 сек)")
 
         await stop_event.wait()                
 
