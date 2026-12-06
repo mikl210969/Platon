@@ -68,6 +68,10 @@ class GoldenBounceStrategy:
         self.bar_history: List[Dict] = []
         self._current_bar_time_ms: int = 0
         
+        # ✅ Буферы для формирования 1-минутных свечей и их агрегации в 5-минутные
+        self._1min_candles: List[Dict] = []
+        self._last_5min_boundary: int = 0
+        
         self.swing_sl_cfg = self.config.get("trading", {}).get("swing_sl", {})
         self.instrument_filters = self.config.get("trading", {}).get("instrument_filters", {})
 
@@ -282,43 +286,71 @@ class GoldenBounceStrategy:
         if price <= 0 or ts_ms <= 0:
             return
         
-        bar_time_ms = (ts_ms // 300000) * 300000
+        # 1. Формируем 1-минутные свечи
+        min_time_ms = (ts_ms // 60000) * 60000
         
-        if not self.bar_history or self.bar_history[-1]["time"] < bar_time_ms:
-            self.bar_history.append({
-                "time": bar_time_ms,
+        if not self._1min_candles or self._1min_candles[-1]["time"] < min_time_ms:
+            self._1min_candles.append({
+                "time": min_time_ms,
                 "open": price,
                 "high": price,
                 "low": price,
                 "close": price
             })
-            self._current_bar_time_ms = bar_time_ms
-            
-            # ✅ ЛОГ: новая свеча сформирована
-            logger.debug(f"📊 [{self.symbol}] Новая свеча: time={datetime.fromtimestamp(bar_time_ms/1000, tz=timezone.utc)}, price={price}, зон={len(self.active_zones)}")
-            
-            # ✅ Проверяем отскок для всех зон при формировании новой свечи
-            for zone in self.active_zones:
-                if zone.status == ZoneStatus.CONFIRMED:
-                    if zone.check_departure(self.bar_history[-1], self.min_departure_atr_mult):
-                        dept = abs(zone.price - (zone.extreme_price or zone.price))
-                        logger.info(f"📉 [{self.symbol}] ZONE DEPARTED: {zone.id} ({zone.trade_side}) @ {zone.price} | Extreme: {zone.extreme_price} | Dept: {dept:.2f}")
-                        zone.status = ZoneStatus.DEPARTED
-                    else:
-                        # ✅ ЛОГ: отскок не подтверждён
-                        logger.debug(f"⏳ [{self.symbol}] Zone {zone.id} ({zone.trade_side}) @ {zone.price}: отскок не подтверждён (red_candles={zone.red_candles_below_wall})")
         else:
-            last = self.bar_history[-1]
-            last["high"] = max(last["high"], price)
-            last["low"] = min(last["low"], price)
-            last["close"] = price
+            last_1min = self._1min_candles[-1]
+            last_1min["high"] = max(last_1min["high"], price)
+            last_1min["low"] = min(last_1min["low"], price)
+            last_1min["close"] = price
         
-        if len(self.bar_history) > 200:
-            self.bar_history = self.bar_history[-200:]
+        # Ограничиваем буфер 1-минутных свечей (храним последние 10 минут)
+        if len(self._1min_candles) > 10:
+            self._1min_candles = self._1min_candles[-10:]
+
+        # 2. Проверяем, закрылась ли 5-минутная свеча
+        current_5min_boundary = (ts_ms // 300000) * 300000
         
-        for zone in self.active_zones:
-            if zone.status != ZoneStatus.INVALIDATED:
-                zone.bar_history = self.bar_history
+        # Инициализация границы при первом запуске
+        if self._last_5min_boundary == 0:
+            self._last_5min_boundary = current_5min_boundary
+            return
+        
+        if current_5min_boundary > self._last_5min_boundary:
+            # Собираем 1-минутные свечи, которые попали в завершившийся 5-минутный интервал
+            start_time = self._last_5min_boundary
+            end_time = current_5min_boundary
+            
+            candles_in_window = [c for c in self._1min_candles if start_time <= c["time"] < end_time]
+            
+            if candles_in_window:
+                # Агрегируем в одну полноценную 5-минутную свечу
+                agg_candle = {
+                    "time": start_time,
+                    "open": candles_in_window[0]["open"],
+                    "high": max(c["high"] for c in candles_in_window),
+                    "low": min(c["low"] for c in candles_in_window),
+                    "close": candles_in_window[-1]["close"]
+                }
+                
+                self.bar_history.append(agg_candle)
+                if len(self.bar_history) > 200:
+                    self.bar_history = self.bar_history[-200:]
+                
+                for zone in self.active_zones:
+                    if zone.status != ZoneStatus.INVALIDATED:
+                        zone.bar_history = self.bar_history
+
+                # ✅ Проверяем отскок по агрегированной 5-минутной свече
+                for zone in self.active_zones:
+                    if zone.status == ZoneStatus.CONFIRMED:
+                        if zone.check_departure(agg_candle, self.min_departure_atr_mult):
+                            dept = abs(zone.price - (zone.extreme_price or zone.price))
+                            logger.info(f"📉 [{self.symbol}] ZONE DEPARTED: {zone.id} ({zone.trade_side}) @ {zone.price} | Extreme: {zone.extreme_price} | Dept: {dept:.2f}")
+                            zone.status = ZoneStatus.DEPARTED
+                        else:
+                            logger.info(f"⏳ [{self.symbol}] Zone {zone.id} ({zone.trade_side}) @ {zone.price}: отскок не подтверждён (red_candles={zone.red_candles_below_wall})")
+            
+            self._last_5min_boundary = current_5min_boundary
 
     async def _on_trade_tape(self, trades: List[Dict]):
         try:
@@ -329,8 +361,8 @@ class GoldenBounceStrategy:
             
             # Логируем первые 5 вызовов для диагностики
             if self._tap_call_count <= 5:
-                logger.debug(f"📡 [{self.symbol}] _on_trade_tape вызван #{self._tap_call_count}")
-                logger.debug(f"   Тип trades: {type(trades)}")
+                logger.info(f"📡 [{self.symbol}] _on_trade_tape вызван #{self._tap_call_count}")
+                logger.info(f"   Тип trades: {type(trades)}")
                 logger.debug(f"   Длина trades: {len(trades) if hasattr(trades, '__len__') else 'N/A'}")
                 logger.debug(f"   Активных зон: {len(self.active_zones)}")
                 
@@ -389,7 +421,7 @@ class GoldenBounceStrategy:
             
             # Статистика каждые 10 вызовов
             if self._tap_call_count % 10 == 0:
-                logger.debug(f"📊 [{self.symbol}] Статистика _on_trade_tape: обработано={processed}, пропущено(ts)={skipped_ts}, пропущено(side)={skipped_side}")
+                logger.info(f"📊 [{self.symbol}] Статистика _on_trade_tape: обработано={processed}, пропущено(ts)={skipped_ts}, пропущено(side)={skipped_side}")
                     
         except Exception as e:
             logger.error(f"❌ [{self.symbol}] Ошибка в _on_trade_tape: {e}", exc_info=True)
@@ -512,47 +544,54 @@ class GoldenBounceStrategy:
                     await self._invalidate_zone(zone, "RETURN_TIMEOUT")
                 else:
                     # ✅ Передаем tick_size для расчета адаптивного коридора
-                    tick_size_map = {"SOLUSDT": 0.01, "BTCUSDT": 0.1, "ETHUSDT": 0.01, 
-                                    "LINKUSDT": 0.001, "BNBUSDT": 0.1, "AVAXUSDT": 0.01, "XRPUSDT": 0.0001}
+                    tick_size_map = {"SOLUSDT": 0.01, "BTCUSDT": 0.1, "ETHUSDT": 0.01,
+                                     "LINKUSDT": 0.001, "BNBUSDT": 0.1, "AVAXUSDT": 0.01, "XRPUSDT": 0.0001}
                     tick_size = tick_size_map.get(self.symbol, 0.01)
-                    
+
+                    # ✅ FIX: high_price может быть None после загрузки зоны из файла.
+                    # Восстанавливаем от стены и берем в локальную переменную float —
+                    # снимает все 5 предупреждений Pylance и реальный TypeError на runtime.
+                    if zone.high_price is None:
+                        zone.high_price = zone.price
+                    hp: float = zone.high_price
+
                     # ✅ ПРОВЕРКА 1: цена должна быть в коридоре (без смены статуса)
                     atr_tolerance = zone.atr_at_creation * 0.05
                     min_tolerance = tick_size * 10
                     return_tolerance = max(atr_tolerance, min_tolerance)
-                    
-                    in_corridor = (zone.high_price - return_tolerance) <= current_price <= (zone.high_price + return_tolerance)
-                    
+
+                    in_corridor = (hp - return_tolerance) <= current_price <= (hp + return_tolerance)
+
                     if not in_corridor:
                         continue  # цена не в коридоре, пропускаем
-                    
+
                     # ✅ ПРОВЕРКА 2: цена должна быть в пределах 3 тиков от стены
                     max_entry_offset = tick_size * 3  # offset(2) + 1 допуск
-                    if abs(current_price - zone.high_price) > max_entry_offset:
-                        distance_ticks = abs(current_price - zone.high_price) / tick_size
-                        logger.info(f"⚠️ [{self.symbol}] Цена {current_price} дальше {distance_ticks:.1f} тиков от стены {zone.high_price}, пропускаем")
+                    if abs(current_price - hp) > max_entry_offset:
+                        distance_ticks = abs(current_price - hp) / tick_size
+                        logger.info(f"⚠️ [{self.symbol}] Цена {current_price} дальше {distance_ticks:.1f} тиков от стены {hp}, пропускаем")
                         self._log_autopsy("SIGNAL_REJECTED", {
                             "zone_id": zone.id,
                             "reason": "price_too_far_from_wall",
                             "current_price": current_price,
-                            "wall_price": zone.high_price,
+                            "wall_price": hp,
                             "distance_ticks": round(distance_ticks, 1),
                             "max_allowed_ticks": 3
                         })
                         continue  # не меняем статус, ждем следующего тика
-                    
+
                     # ✅ ПРОВЕРКА 3: теперь меняем статус и фиксируем время
                     zone.status = ZoneStatus.RETURNING
                     zone.corridor_entry_time = now  # время входа в коридор
-                    
+
                     # Фиксируем время касания стены (в пределах 1 тика)
-                    if abs(current_price - zone.high_price) <= tick_size:
+                    if abs(current_price - hp) <= tick_size:
                         if zone.wall_touch_time is None:
                             zone.wall_touch_time = now
-                    
+
                     return_bars = zone.calculate_return_bars()
                     logger.info(f"🔄 [{self.symbol}] ZONE RETURNING: {zone.id} ({zone.trade_side}) @ {zone.price} | "
-                            f"return_bars={return_bars} | CumDelta: {zone.cumulative_delta:.2f}")
+                                f"return_bars={return_bars} | CumDelta: {zone.cumulative_delta:.2f}")
                     await self._evaluate_signal(zone, current_price)
                     zone.status = ZoneStatus.SIGNAL_READY
 
@@ -830,11 +869,13 @@ class GoldenBounceStrategy:
             max_notional_usd = self.config.get("trading", {}).get("risk", {}).get("max_notional_usd", 50000.0)
             min_notional_usd = self.config.get("trading", {}).get("risk", {}).get("min_notional_usd", 100.0)
 
-            entry_price = levels["entry"]
-            
-            # ✅ ИСПРАВЛЕНИЕ 1: Синхронизируем risk_per_unit с финальным расстоянием до SL, 
-            # чтобы размер позиции точно соответствовал целевому риску.
-            sl_dist = abs(entry_price - levels["sl"])
+            # ✅ Типизированные переменные — чистит 5 ошибок Pylance
+            entry_price: float = float(levels["entry"])
+            sl_price: float = float(levels["sl"])
+            tp1_price: float = float(levels["tp1"])
+            tp2_price: float = float(levels["tp2"])
+
+            sl_dist = abs(entry_price - sl_price)
             risk_per_unit = sl_dist
 
             if risk_per_unit <= 0 or entry_price <= 0:
@@ -862,14 +903,14 @@ class GoldenBounceStrategy:
 
             logger.info(f"📐 [{self.symbol}] USDT Sizing: risk=${risk_usd:.2f}, notional=${final_notional:.2f} → size={size:.4f}")
 
-            gross_profit_tp2 = size * abs(levels["tp2"] - entry_price)
+            gross_profit_tp2 = size * abs(tp2_price - entry_price)
             est_commission = final_notional * self.fee_rate * 2
             if gross_profit_tp2 < (est_commission * 1.5):
                 self._log_autopsy("SIGNAL_REJECTED", {"zone_id": zone.id, "reason": "positive_ev_failed"})
                 return
 
             early_be_fraction = self.swing_sl_cfg.get("early_be_fraction", 0.5)
-            tp1_distance = abs(levels["tp1"] - entry_price)
+            tp1_distance = abs(tp1_price - entry_price)
             be_offset = tp1_distance * early_be_fraction
 
             min_be_offset = (est_commission * 1.2) / size if size > 0 else 0
@@ -879,25 +920,21 @@ class GoldenBounceStrategy:
             be_price = entry_price + be_offset if zone.trade_side == "LONG" else entry_price - be_offset
             logger.info(f"🛡️ [{self.symbol}] early_BE: {be_price:.4f} (offset={be_offset:.4f}, {early_be_fraction*100:.0f}% to TP1)")
 
-            # ✅ R:R метрики (считаются до создания паспорта)
-            rr_tp1 = abs(levels["tp1"] - entry_price) / sl_dist if sl_dist > 0 else 0.0
-            rr_tp2 = abs(levels["tp2"] - entry_price) / sl_dist if sl_dist > 0 else 0.0
+            rr_tp1 = abs(tp1_price - entry_price) / sl_dist if sl_dist > 0 else 0.0
+            rr_tp2 = abs(tp2_price - entry_price) / sl_dist if sl_dist > 0 else 0.0
 
             passport = TradePassport(
                 signal_id=zone.id, strategy="GoldenBounce", signal_source=SignalSource.TEST,
                 symbol=self.symbol, side=zone.trade_side, entry_price=entry_price,
-                sl_price=levels["sl"], tp1_price=levels["tp1"], tp2_price=levels["tp2"],
+                sl_price=sl_price, tp1_price=tp1_price, tp2_price=tp2_price,
                 be_price=be_price, planned_size=size, position_size=size,
                 target_risk_usdt=risk_usd, status="IDLE",
-                # ✅ R:R метрики
                 rr_tp1=round(rr_tp1, 2), rr_tp2=round(rr_tp2, 2),
-                # ✅ Информация о зоне
                 zone_price=zone.price,
                 zone_side=zone.side,
                 zone_volume=zone.peak_volume,
                 zone_atr=zone.atr_at_creation,
                 zone_created_at=zone.created_at.isoformat() if zone.created_at else None,
-                # ✅ ИСПРАВЛЕНИЕ 2: Передаем источник SL и цену границы кластера в паспорт
                 sl_source=levels.get("sl_source", "unknown"),
                 cluster_boundary_price=levels.get("cluster_boundary_price"),
             )
@@ -909,28 +946,24 @@ class GoldenBounceStrategy:
             limit_price = zone.price + (tick_size * offset_ticks) if zone.trade_side == "LONG" else zone.price - (tick_size * offset_ticks)
             limit_price = round(limit_price / tick_size) * tick_size
 
-            rr_ratio = abs(levels["tp2"] - entry_price) / risk_per_unit if risk_per_unit > 0 else 0
-            logger.info(f"🎯 [{self.symbol}] SIGNAL GENERATED: {zone.id} | {zone.trade_side} @ {entry_price:.2f} | SL: {levels['sl']:.2f} | TP1: {levels['tp1']:.2f} | TP2: {levels['tp2']:.2f} | R:R={rr_ratio:.2f}")
+            rr_ratio = abs(tp2_price - entry_price) / risk_per_unit if risk_per_unit > 0 else 0
+            logger.info(f"🎯 [{self.symbol}] SIGNAL GENERATED: {zone.id} | {zone.trade_side} @ {entry_price:.2f} | SL: {sl_price:.2f} | TP1: {tp1_price:.2f} | TP2: {tp2_price:.2f} | R:R={rr_ratio:.2f}")
 
-            # ✅ ШАГ 7: расширенная телеметрия по кластерному SL и встречному кластеру
             autopsy_record = {
                 "zone_id": zone.id, "side": zone.trade_side, "wall_price": zone.price, "limit_price": limit_price,
-                "sl": levels["sl"], "tp1": levels["tp1"], "tp2": levels["tp2"], "risk_per_unit": risk_per_unit,
+                "sl": sl_price, "tp1": tp1_price, "tp2": tp2_price, "risk_per_unit": risk_per_unit,
                 "size": size, "notional_usd": round(final_notional, 2), "be_price": be_price,
                 "cumulative_delta": zone.cumulative_delta, "rr_ratio": round(rr_ratio, 3), "actual_risk_usd": round(actual_risk, 2),
                 "return_bars": zone.calculate_return_bars(), "return_delta": round(zone.calculate_return_delta(), 2),
                 "swing_sl_enabled": self.swing_sl_cfg.get("enabled", False),
-                # Кластерная телеметрия
                 "sl_source": levels.get("sl_source", "unknown"),
                 "cluster_sl_shadow": levels.get("cluster_sl_shadow"),
                 "cluster_boundary_price": levels.get("cluster_boundary_price"),
                 "opposite_cluster_found": levels.get("opposite_cluster_found", False),
                 "opposite_cluster_price": levels.get("opposite_cluster_price"),
                 "tp2_shifted": levels.get("tp2_shifted", False),
-                # ✅ R:R метрики
                 "rr_tp1": round(rr_tp1, 2),
                 "rr_tp2": round(rr_tp2, 2),
-                # ✅ Информация о зоне
                 "zone_price": zone.price,
                 "zone_side": zone.side,
                 "zone_volume": zone.peak_volume,

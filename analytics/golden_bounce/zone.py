@@ -132,14 +132,14 @@ class GBZone:
         if self.status != ZoneStatus.CONFIRMED:
             return False
         
-        logger.debug(f"🕯️ [{self.symbol}] Zone {self.id} ({self.trade_side}) @ {self.price}: check_bounce_candles, bar_close={bar['close']}, bar_open={bar['open']}, red_candles={self.red_candles_below_wall}")
+        logger.info(f"🕯️ [{self.symbol}] Zone {self.id} ({self.trade_side}) @ {self.price}: bar close={bar['close']}, open={bar['open']}, low={bar['low']}, high={bar['high']}, red_candles={self.red_candles_below_wall}")
         
         # Для SHORT (ask): стена сверху, цена должна уйти вниз
         if self.side == "ask":
             # Свеча должна закрыться ниже стены
             if bar["close"] >= self.price:
                 if self.red_candles_below_wall > 0:
-                    logger.debug(f"❌ [{self.symbol}] Zone {self.id}: свеча закрылась выше стены {self.price}, сброс счётчика")
+                    logger.info(f"❌ [{self.symbol}] Zone {self.id}: свеча закрылась выше стены {self.price}, сброс счётчика")
                 self.red_candles_below_wall = 0
                 self.last_low_below_wall = 0.0
                 return False
@@ -157,23 +157,23 @@ class GBZone:
                         logger.info(f"🎯 [{self.symbol}] Zone {self.id}: отскок подтверждён ({self.red_candles_below_wall} красных свечей)")
                         return True
                 else:
-                    logger.debug(f"⚠️ [{self.symbol}] Zone {self.id}: минимум не обновлён ({bar['low']} >= {self.last_low_below_wall}), сброс")
+                    logger.info(f"⚠️ [{self.symbol}] Zone {self.id}: минимум не обновлён ({bar['low']} >= {self.last_low_below_wall}), сброс")
                     self.red_candles_below_wall = 0
                     self.last_low_below_wall = 0.0
             elif bar["close"] > bar["open"]:
                 # Зелёная свеча — сброс
-                logger.debug(f"❌ [{self.symbol}] Zone {self.id}: зелёная свеча, сброс счётчика")
+                logger.info(f"❌ [{self.symbol}] Zone {self.id}: зелёная свеча, сброс счётчика")
                 self.red_candles_below_wall = 0
                 self.last_low_below_wall = 0.0
             else:
                 # Doji (close == open) — нейтральная, не сбрасываем
-                logger.debug(f"⏸️ [{self.symbol}] Zone {self.id}: doji-свеча, пропускаем")
+                logger.info(f"⏸️ [{self.symbol}] Zone {self.id}: doji-свеча, пропускаем")
         
         # Для LONG (bid): стена снизу, цена должна уйти вверх
         else:
             if bar["close"] <= self.price:
                 if self.red_candles_below_wall > 0:
-                    logger.debug(f"❌ [{self.symbol}] Zone {self.id}: свеча закрылась ниже стены {self.price}, сброс счётчика")
+                    logger.info(f"❌ [{self.symbol}] Zone {self.id}: свеча закрылась ниже стены {self.price}, сброс счётчика")
                 self.red_candles_below_wall = 0
                 self.last_low_below_wall = 0.0
                 return False
@@ -190,19 +190,19 @@ class GBZone:
                         logger.info(f"🎯 [{self.symbol}] Zone {self.id}: отскок подтверждён ({self.red_candles_below_wall} зелёных свечей)")
                         return True
                 else:
-                    logger.debug(f"⚠️ [{self.symbol}] Zone {self.id}: максимум не обновлён ({bar['high']} <= {self.last_low_below_wall}), сброс")
+                    logger.info(f"⚠️ [{self.symbol}] Zone {self.id}: максимум не обновлён ({bar['high']} <= {self.last_low_below_wall}), сброс")
                     self.red_candles_below_wall = 0
                     self.last_low_below_wall = 0.0
             elif bar["close"] < bar["open"]:
                 # Красная свеча — сброс
-                logger.debug(f"❌ [{self.symbol}] Zone {self.id}: красная свеча, сброс счётчика")
+                logger.info(f"❌ [{self.symbol}] Zone {self.id}: красная свеча, сброс счётчика")
                 self.red_candles_below_wall = 0
                 self.last_low_below_wall = 0.0
             else:
                 # Doji (close == open) — нейтральная, не сбрасываем
-                logger.debug(f"⏸️ [{self.symbol}] Zone {self.id}: doji-свеча, пропускаем")
+                logger.info(f"⏸️ [{self.symbol}] Zone {self.id}: doji-свеча, пропускаем")
         
-        return False  
+        return False 
 
     def check_departure(self, bar: Optional[Dict] = None, 
                         min_departure_atr_mult: float = 0.8) -> bool:
