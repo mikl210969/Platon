@@ -32,12 +32,11 @@ trading:
   
   swing_sl:
     enabled: true
-    swing_n: 5
+    swing_n: 3              # было 5
     swing_window: 48
     sl_buffer_atr_mult: 0.5
     tp1_mult: 1.0
     tp2_mult: 2.0
-    early_be_fraction: 0.5
   
   cluster_search:
     enabled: true

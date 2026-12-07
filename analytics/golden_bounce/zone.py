@@ -607,7 +607,7 @@ class GBZone:
                 )
 
         if swing_sl_cfg and swing_sl_cfg.get("enabled", False) and atr > 0:
-            swing_result = self._calculate_sl_tp_swing(current_entry_price, swing_sl_cfg, atr)
+            swing_result = self._calculate_sl_tp_swing(current_entry_price, swing_sl_cfg, atr, tick_size)
             if swing_result:
                 if cluster_sl_shadow_price is not None:
                     swing_result["cluster_sl_shadow"] = cluster_sl_shadow_price
@@ -615,7 +615,13 @@ class GBZone:
                 swing_result["cluster_boundary_price"] = cluster_boundary_price
                 return swing_result
 
-        legacy_result = self._calculate_sl_tp_legacy(current_entry_price, sl_buffer_pct, tp1_fraction)
+        legacy_result = self._calculate_sl_tp_legacy(
+            current_entry_price, sl_buffer_pct,
+            tp1_mult=swing_sl_cfg.get("tp1_mult", 1.0) if swing_sl_cfg else 1.0,
+            tp2_mult=swing_sl_cfg.get("tp2_mult", 2.0) if swing_sl_cfg else 2.0,
+            tick_size=tick_size,
+            atr=atr
+        )
         if legacy_result:
             legacy_result["sl_source"] = "legacy"
             if cluster_sl_shadow_price is not None:
@@ -623,7 +629,8 @@ class GBZone:
             legacy_result["cluster_boundary_price"] = cluster_boundary_price
         return legacy_result
 
-    def _calculate_sl_tp_swing(self, current_entry_price: float, cfg: dict, atr: float) -> Optional[dict]:
+    def _calculate_sl_tp_swing(self, current_entry_price: float, cfg: dict, atr: float,
+                            tick_size: float = 0.01) -> Optional[dict]:
         lng = self.side == "bid"
         n = cfg.get("swing_n", 5)
         window = cfg.get("swing_window", 48)
@@ -634,7 +641,13 @@ class GBZone:
         swing = self.find_swing(n, window, lng)
         if swing is None:
             logger.warning(f"⚠️ [{self.symbol}] Swing not found, falling back to legacy SL")
-            return self._calculate_sl_tp_legacy(current_entry_price, 0.002, 0.5)
+            return self._calculate_sl_tp_legacy(
+                current_entry_price, 0.002,
+                tp1_mult=tp1_mult,          # ✅ из cfg, не из swing_sl_cfg
+                tp2_mult=tp2_mult,          # ✅
+                tick_size=tick_size,        # ✅ из параметра метода
+                atr=atr                     # ✅ из параметра метода
+            )
 
         if lng:
             sl = swing - sl_buffer_atr_mult * atr
@@ -667,31 +680,67 @@ class GBZone:
         }
 
     def _calculate_sl_tp_legacy(self, current_entry_price: float, sl_buffer_pct: float,
-                                 tp1_fraction: float) -> Optional[dict]:
+                                tp1_mult: float = 1.0, tp2_mult: float = 2.0,
+                                tick_size: float = 0.01, atr: float = 0.0) -> Optional[dict]:
+        """
+        Legacy SL: buffer от зоны, TP от sl_distance (не departure_abs).
+        Используется только если cluster и swing недоступны.
+        """
         if self.high_price is None or self.price is None or self.extreme_price is None:
             return None
 
         departure_abs = abs(self.price - self.extreme_price)
         buffer = max(self.price * sl_buffer_pct, 0.01)
 
-        if self.side == "bid":
+        lng = self.side == "bid"
+        if lng:
             sl = self.price - buffer
-            tp1 = current_entry_price + (departure_abs * tp1_fraction)
-            tp2 = current_entry_price + departure_abs
+            sl_distance = current_entry_price - sl
+            if sl_distance <= 0:
+                logger.warning(f"⚠️ [{self.symbol}] Legacy SL >= entry for LONG, invalid")
+                return None
+            tp1 = current_entry_price + sl_distance * tp1_mult
+            tp2 = current_entry_price + sl_distance * tp2_mult
         else:
             sl = self.price + buffer
-            tp1 = current_entry_price - (departure_abs * tp1_fraction)
-            tp2 = current_entry_price - departure_abs
+            sl_distance = sl - current_entry_price
+            if sl_distance <= 0:
+                logger.warning(f"⚠️ [{self.symbol}] Legacy SL <= entry for SHORT, invalid")
+                return None
+            tp1 = current_entry_price - sl_distance * tp1_mult
+            tp2 = current_entry_price - sl_distance * tp2_mult
 
-        risk_per_unit = abs(current_entry_price - sl)
+        # Проверка минимального R:R
+        if tp1_mult < 1.0:
+            logger.warning(f"⚠️ [{self.symbol}] Legacy SL: tp1_mult={tp1_mult:.2f} < 1.0, invalid")
+            return None
+
+        # Округление SL/TP по tick_size
+        if lng:
+            sl = math.floor(sl / tick_size) * tick_size
+            tp1 = math.ceil(tp1 / tick_size) * tick_size
+            tp2 = math.ceil(tp2 / tick_size) * tick_size
+        else:
+            sl = math.ceil(sl / tick_size) * tick_size
+            tp1 = math.floor(tp1 / tick_size) * tick_size
+            tp2 = math.floor(tp2 / tick_size) * tick_size
+
+        # Логирование (если ATR доступен)
+        if atr > 0:
+            logger.info(f"🎯 [{self.symbol}] LEGACY SL: sl={sl:.4f}, TP1={tp1:.4f}, TP2={tp2:.4f}, "
+                        f"distance={sl_distance:.4f} ({sl_distance/atr:.2f} ATR)")
+        else:
+            logger.info(f"🎯 [{self.symbol}] LEGACY SL: sl={sl:.4f}, TP1={tp1:.4f}, TP2={tp2:.4f}, "
+                        f"distance={sl_distance:.4f}")
 
         return {
             "entry": current_entry_price,
             "sl": sl,
             "tp1": tp1,
             "tp2": tp2,
-            "risk_per_unit": risk_per_unit,
-            "departure_abs": departure_abs
+            "risk_per_unit": sl_distance,
+            "departure_abs": departure_abs,
+            "sl_source": "legacy"
         }
 
     def to_dict(self) -> dict:
