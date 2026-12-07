@@ -169,26 +169,9 @@ class OrderManager:
                 "sl_distance": abs(passport.entry_price - passport.sl_price) / passport.entry_price * 100
             })
 
-            # ==========================================================
-            # 🚀 НОВОЕ: АГРЕССИВНОЕ ИСПОЛНЕНИЕ (TAKER с защитой от проскальзывания)
-            # ==========================================================
-            # Чтобы гарантировать полное исполнение (избежать partial fills), 
-            # мы выставляем лимитный ордер с ценой, которая "перепрыгивает" спред.
-            # Для LONG: цена на 0.05% выше лимита (гарантирует покупку по Ask)
-            # Для SHORT: цена на 0.05% ниже лимита (гарантирует продажу по Bid)
-            # Это обеспечивает мгновенное исполнение (Taker), но ограничивает 
-            # максимальное проскальзывание значением 0.05%.
-            slippage_tolerance = 0.0005  # 0.05%
-            price_float = float(limit_price)
-            
-            if passport.side == "LONG":
-                aggressive_price = str(price_float * (1 + slippage_tolerance))
-            else:
-                aggressive_price = str(price_float * (1 - slippage_tolerance))
-            
-            passport.add_event("ACTION: PLACE_ENTRY", f"Агрессивный вход {passport.side} {safe_qty} @ лимит {limit_price} (исполнение до {aggressive_price})")
-            logger.info(f"[{passport.passport_id}] Размещение агрессивного входа: {passport.side} {safe_qty} @ лимит {limit_price} (агр. цена: {aggressive_price})")
-            # ==========================================================
+            # ✅ ЛИМИТНЫЙ ВХОД: используем точную цену зоны без slippage
+            passport.add_event("ACTION: PLACE_ENTRY", f"Лимитный вход {passport.side} {safe_qty} @ {limit_price}")
+            logger.info(f"[{passport.passport_id}] Размещение лимитного ордера: {passport.side} {safe_qty} @ {limit_price}")
 
             extra_params = {}
             if order_link_id:
@@ -199,7 +182,7 @@ class OrderManager:
                 symbol=passport.symbol,
                 side="Buy" if passport.side == "LONG" else "Sell",
                 qty=self._format_qty(safe_qty, passport.symbol),
-                price=aggressive_price,  # ✅ ИСПОЛЬЗУЕМ АГРЕССИВНУЮ ЦЕНУ
+                price=str(limit_price),  # ✅ ЛИМИТНАЯ ЦЕНА БЕЗ SLIPPAGE
                 order_type="Limit",      # ✅ ОСТАЕМ LIMIT ДЛЯ ЗАЩИТЫ ОТ БЕЗУМНОГО ПРОСКАЛЬЗЫВАНИЯ
                 time_in_force="GTC",
                 extra_params=extra_params,
