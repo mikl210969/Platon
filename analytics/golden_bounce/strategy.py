@@ -169,6 +169,7 @@ class GoldenBounceStrategy:
                         zone.extreme_price = float(z_data["max_price_after"])
                     
                     zone.cumulative_delta = float(z_data.get("cumulative_delta", 0.0))
+                    zone.return_phase = z_data.get("return_phase", 1)  # Восстановление фазы возврата
                     
                     self.active_zones.append(zone)
                     loaded += 1
@@ -545,65 +546,75 @@ class GoldenBounceStrategy:
                 else:
                     # ✅ Передаем tick_size для расчета адаптивного коридора
                     tick_size_map = {"SOLUSDT": 0.01, "BTCUSDT": 0.1, "ETHUSDT": 0.01,
-                                     "LINKUSDT": 0.001, "BNBUSDT": 0.1, "AVAXUSDT": 0.01, "XRPUSDT": 0.0001}
+                                    "LINKUSDT": 0.001, "BNBUSDT": 0.1, "AVAXUSDT": 0.01, "XRPUSDT": 0.0001}
                     tick_size = tick_size_map.get(self.symbol, 0.01)
 
                     # ✅ FIX: high_price может быть None после загрузки зоны из файла.
-                    # Восстанавливаем от стены и берем в локальную переменную float —
-                    # снимает все 5 предупреждений Pylance и реальный TypeError на runtime.
                     if zone.high_price is None:
                         zone.high_price = zone.price
                     hp: float = zone.high_price
 
-                    # ✅ ПРОВЕРКА 1: цена должна быть в коридоре (без смены статуса)
-                    atr_tolerance = zone.atr_at_creation * 0.05
-                    min_tolerance = tick_size * 10
-                    return_tolerance = max(atr_tolerance, min_tolerance)
-
-                    in_corridor = (hp - return_tolerance) <= current_price <= (hp + return_tolerance)
-
-                    if not in_corridor:
-                        continue  # цена не в коридоре, пропускаем
-
-                    # ✅ ПРОВЕРКА 2: цена должна быть в пределах 3 тиков от стены
-                    max_entry_offset = tick_size * 3  # offset(2) + 1 допуск
-                    if abs(current_price - hp) > max_entry_offset:
-                        distance_ticks = abs(current_price - hp) / tick_size
-                        logger.info(f"⚠️ [{self.symbol}] Цена {current_price} дальше {distance_ticks:.1f} тиков от стены {hp}, пропускаем")
-                        self._log_autopsy("SIGNAL_REJECTED", {
-                            "zone_id": zone.id,
-                            "reason": "price_too_far_from_wall",
-                            "current_price": current_price,
-                            "wall_price": hp,
-                            "distance_ticks": round(distance_ticks, 1),
-                            "max_allowed_ticks": 3
-                        })
-                        continue  # не меняем статус, ждем следующего тика
-
-                    # ✅ ПРОВЕРКА 3: теперь меняем статус и фиксируем время
+                    # ✅ ДВУХФАЗНАЯ ПРОВЕРКА ВОЗВРАТА
+                    
+                    # Инициализация фазы (если нет)
+                    if not hasattr(zone, 'return_phase'):
+                        zone.return_phase = 1
+                    
+                    # Фаза 1: широкий коридор (0.5 ATR от стены, мин 10 тиков)
+                    phase1_width = max(current_atr * 0.5, tick_size * 10)
+                    in_phase1 = (hp - phase1_width) <= current_price <= (hp + phase1_width)
+                    
+                    if not in_phase1:
+                        # Цена не в широком коридоре — сбрасываем фазу
+                        zone.return_phase = 1
+                        continue
+                    
+                    if zone.return_phase == 1:
+                        # Фаза 1: проверяем агрессивность возврата
+                        return_delta = abs(zone.cumulative_delta - zone.delta_bounce_snapshot)
+                        normalized_return = return_delta / current_atr if current_atr > 0 else 0
+                        
+                        if normalized_return > 1.5:
+                            # Агрессивный возврат — отклоняем
+                            logger.info(f"⚠️ [{self.symbol}] Агрессивный возврат: {normalized_return:.2f} ATR > 1.5, invalidate")
+                            await self._invalidate_zone(zone, "AGGRESSIVE_RETURN")
+                            continue
+                        
+                        # Фаза 1 пройдена — переходим к Фазе 2
+                        zone.return_phase = 2
+                        logger.info(f"✅ [{self.symbol}] Фаза 1 пройдена: return_delta={normalized_return:.2f} ATR, переходим к Фазе 2")
+                    
+                    # Фаза 2: узкий коридор (0.1 ATR от стены, мин 3 тика)
+                    phase2_width = max(current_atr * 0.1, tick_size * 3)
+                    in_phase2 = (hp - phase2_width) <= current_price <= (hp + phase2_width)
+                    
+                    if not in_phase2:
+                        # Цена в широком коридоре, но не в узком — ждём
+                        continue
+                    
+                    # Цена в узком коридоре — меняем статус и вызываем _evaluate_signal
                     zone.status = ZoneStatus.RETURNING
-                    zone.corridor_entry_time = now  # время входа в коридор
-
-                    # Фиксируем время касания стены (в пределах 1 тика)
+                    zone.corridor_entry_time = now
+                    
                     if abs(current_price - hp) <= tick_size:
                         if zone.wall_touch_time is None:
                             zone.wall_touch_time = now
-
+                    
                     return_bars = zone.calculate_return_bars()
                     logger.info(f"🔄 [{self.symbol}] ZONE RETURNING: {zone.id} ({zone.trade_side}) @ {zone.price} | "
                                 f"return_bars={return_bars} | CumDelta: {zone.cumulative_delta:.2f}")
                     await self._evaluate_signal(zone, current_price)
                     zone.status = ZoneStatus.SIGNAL_READY
 
-            self.active_zones = [z for z in self.active_zones if z.status != ZoneStatus.INVALIDATED]
+        self.active_zones = [z for z in self.active_zones if z.status != ZoneStatus.INVALIDATED]
 
-            try:
-                from execution.passport_manager import is_terminal
-                for zid in [k for k, p in self._pending_entries.items() if is_terminal(getattr(p, "status", "CLOSED"))]:
-                    del self._pending_entries[zid]
-            except Exception: pass
+        try:
+            from execution.passport_manager import is_terminal
+            for zid in [k for k, p in self._pending_entries.items() if is_terminal(getattr(p, "status", "CLOSED"))]:
+                del self._pending_entries[zid]
+        except Exception: pass
 
-            self._save_active_zones()
+        self._save_active_zones()
 
     def _check_instrument_filter(self, zone: GBZone) -> bool:
         instr_filter = self.instrument_filters.get(self.symbol)

@@ -55,6 +55,7 @@ class GBZone:
     delta_bounce_snapshot: float = 0.0
     wall_touch_time: Optional[datetime] = None
     corridor_entry_time: Optional[datetime] = None
+    return_phase: int = 1  # Фаза возврата: 1 (широкий коридор) → 2 (узкий коридор)
 
     # ✅ Подтверждение отскока свечами
     red_candles_below_wall: int = 0
@@ -761,4 +762,5 @@ class GBZone:
             "bounce_confirmed_by_candles": self.bounce_confirmed_by_candles,
             "corridor_entry_time": self.corridor_entry_time.isoformat() if self.corridor_entry_time else None,
             "wall_touch_time": self.wall_touch_time.isoformat() if self.wall_touch_time else None,
+            "return_phase": self.return_phase,
         }
