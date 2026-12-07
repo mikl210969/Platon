@@ -719,7 +719,10 @@ class GoldenBounceStrategy:
 
         tick_size_map = {"SOLUSDT": 0.01, "BTCUSDT": 0.1, "ETHUSDT": 0.01, "LINKUSDT": 0.001, "BNBUSDT": 0.1, "AVAXUSDT": 0.01, "XRPUSDT": 0.0001}
         tick_size = tick_size_map.get(self.symbol, 0.01)
-        offset_ticks = self.config.get("trading", {}).get("strategies", {}).get("golden_bounce", {}).get("entry_offset_ticks", 1)
+        gb_cfg = self.config.get("trading", {}).get("strategies", {}).get("golden_bounce", {})
+        risk_cfg = gb_cfg.get("risk_management", {})
+        offset_ticks = risk_cfg.get("entry_offset_ticks", 0)
+        logger.info(f"[{self.symbol}] Entry offset: {offset_ticks} ticks, zone_price={zone.price}, limit_price будет рассчитан")
 
         if zone.trade_side == "LONG":
             entry_price = zone.price + (tick_size * offset_ticks)
@@ -941,7 +944,10 @@ class GoldenBounceStrategy:
 
             tick_size_map = {"SOLUSDT": 0.01, "BTCUSDT": 0.1, "ETHUSDT": 0.01, "LINKUSDT": 0.001, "BNBUSDT": 0.1, "AVAXUSDT": 0.01, "XRPUSDT": 0.0001}
             tick_size = tick_size_map.get(self.symbol, 0.01)
-            offset_ticks = self.config.get("trading", {}).get("strategies", {}).get("golden_bounce", {}).get("entry_offset_ticks", 1)
+            gb_cfg = self.config.get("trading", {}).get("strategies", {}).get("golden_bounce", {})
+            risk_cfg = gb_cfg.get("risk_management", {})
+            offset_ticks = risk_cfg.get("entry_offset_ticks", 0)
+            logger.info(f"[{self.symbol}] Entry offset: {offset_ticks} ticks, zone_price={zone.price}, limit_price будет рассчитан")
 
             limit_price = zone.price + (tick_size * offset_ticks) if zone.trade_side == "LONG" else zone.price - (tick_size * offset_ticks)
             limit_price = round(limit_price / tick_size) * tick_size
