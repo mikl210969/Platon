@@ -652,215 +652,244 @@ class GoldenBounceStrategy:
         return True
 
     async def _evaluate_signal(self, zone: GBZone, current_price: float):
-        now = datetime.now(timezone.utc)
+        try:
+            now = datetime.now(timezone.utc)
 
-        if self._last_signal_attempt is not None and (now - self._last_signal_attempt).total_seconds() < self.signal_cooldown_sec:
-            self._log_autopsy("SIGNAL_REJECTED", {"zone_id": zone.id, "reason": "cooldown"})
-            return
-
-        if self.monitor is not None and self.monitor.has_active_position(self.symbol):
-            self._log_autopsy("SIGNAL_REJECTED", {"zone_id": zone.id, "reason": "position_exists_on_exchange"})
-            return
-
-        if self.monitor is not None and self.max_active_per_symbol > 0:
-            from execution.passport_manager import is_terminal
-            active = sum(1 for p in getattr(self.monitor, "active_passports", []) if getattr(p, "symbol", None) == self.symbol and not is_terminal(getattr(p, "status", "CLOSED")))
-            if active >= self.max_active_per_symbol:
-                self._log_autopsy("SIGNAL_REJECTED", {"zone_id": zone.id, "reason": "soft_guard"})
+            # Проверка cooldown
+            if self._last_signal_attempt is not None and (now - self._last_signal_attempt).total_seconds() < self.signal_cooldown_sec:
+                self._log_autopsy("SIGNAL_REJECTED", {"zone_id": zone.id, "reason": "cooldown"})
                 return
 
-        wall_status = self._get_wall_status(zone)
-        if wall_status in ("GONE", "CONSUMED"):
-            await self._invalidate_zone(zone, "WALL_GONE" if wall_status == "GONE" else "WALL_CONSUMED")
-            return
+            # Проверка активной позиции
+            if self.monitor is not None and self.monitor.has_active_position(self.symbol):
+                self._log_autopsy("SIGNAL_REJECTED", {"zone_id": zone.id, "reason": "position_exists_on_exchange"})
+                return
 
-        if not self._check_instrument_filter(zone):
-            return
-
-        current_atr = self._get_current_atr()
-        if current_atr <= 0: current_atr = 0.5
-        
-        delta_bounce = abs(zone.delta_bounce_snapshot)
-        delta_return = abs(zone.cumulative_delta - zone.delta_bounce_snapshot)
-        
-        extreme = zone.extreme_price if zone.extreme_price else zone.price
-        departure_usd = abs(extreme - zone.price)
-        departure_atr_mult = departure_usd / current_atr
-        
-        min_absolute_delta = max(10.0, current_atr * 0.05)
-        
-        if delta_bounce < min_absolute_delta and departure_atr_mult < 2.0:
-            self._log_autopsy("SIGNAL_REJECTED", {"zone_id": zone.id, "reason": "weak_bounce_absolute", "delta_bounce": delta_bounce, "departure_atr_mult": departure_atr_mult})
-            return
-
-        delta_bounce_usd = delta_bounce * zone.price
-        normalized_bounce = delta_bounce_usd / current_atr
-        
-        if normalized_bounce < 0.5:
-            self._log_autopsy("SIGNAL_REJECTED", {"zone_id": zone.id, "reason": "weak_bounce_normalized", "norm_delta": normalized_bounce})
-            return
-
-        min_dar_ratio = 1.8
-        ratio = delta_bounce / max(delta_return, 1.0)
-        
-        if ratio < min_dar_ratio:
-            self._log_autopsy("SIGNAL_REJECTED", {"zone_id": zone.id, "reason": "aggressive_return", "dar_ratio": round(ratio, 2), "delta_return": delta_return})
-            return
-            
-        if delta_return < 10.0:
-            logger.info(f"🎯 [{self.symbol}] Zone {zone.id} ИДЕАЛЬНЫЙ РЕТЕСТ: delta_return={delta_return:.1f}")
-            
-        logger.info(f"✅ [{self.symbol}] Zone {zone.id} ФИЛЬТР ДЕЛЬТЫ ПРОЙДЕН: bounce={delta_bounce:.1f}, return={delta_return:.1f}, DAR={ratio:.2f}")
-
-        if self._latest_ob_snapshot:
-            zone.set_orderbook_snapshot(self._latest_ob_snapshot)
-        else:
-            logger.warning(f"⚠️ [{self.symbol}] Нет актуального снапшота стакана для зоны {zone.id}. Кластерный SL будет недоступен.")
-
-        tick_size_map = {"SOLUSDT": 0.01, "BTCUSDT": 0.1, "ETHUSDT": 0.01, "LINKUSDT": 0.001, "BNBUSDT": 0.1, "AVAXUSDT": 0.01, "XRPUSDT": 0.0001}
-        tick_size = tick_size_map.get(self.symbol, 0.01)
-        gb_cfg = self.config.get("trading", {}).get("strategies", {}).get("golden_bounce", {})
-        risk_cfg = gb_cfg.get("risk_management", {})
-        offset_ticks = risk_cfg.get("entry_offset_ticks", 0)
-        logger.info(f"[{self.symbol}] Entry offset: {offset_ticks} ticks, zone_price={zone.price}, limit_price будет рассчитан")
-
-        if zone.trade_side == "LONG":
-            entry_price = zone.price + (tick_size * offset_ticks)
-        else:
-            entry_price = zone.price - (tick_size * offset_ticks)
-
-        # ✅ ШАГ 2: Попытка найти кластерный SL
-        # Копия конфига (не мутируем живой) + слияние секций + передача ATR для окна сканирования
-        cluster_search_cfg = self.config.get("trading", {}).get("cluster_search", {})
-        cluster_sl_cfg = self.config.get("trading", {}).get("cluster_sl", {})
-        instr_cfg = self.config.get("instruments", {}).get(self.symbol, {})
-
-        cluster_cfg = {
-            **cluster_search_cfg,
-            **cluster_sl_cfg,
-            "atr": current_atr,  # ← для окна сканирования в find_cluster_boundary
-            "min_cluster_volume_usd": instr_cfg.get("min_cluster_volume_usd", 20000),
-        }
-
-        cluster_boundary_price = zone.find_cluster_boundary(tick_size, cluster_cfg)
-        
-        zone.bar_history = self.bar_history
-        
-        # ✅ ШАГ 3: Передаём найденную границу и конфиг кластерного SL в расчёт уровней
-        levels = zone.calculate_sl_tp(
-            entry_price, 
-            self.sl_buffer_pct, 
-            self.tp1_fraction,
-            swing_sl_cfg=self.swing_sl_cfg,
-            atr=current_atr,
-            cluster_boundary_price=cluster_boundary_price,
-            tick_size=tick_size,
-            cluster_sl_cfg=cluster_sl_cfg,
-            cluster_search_cfg=cluster_cfg
-        )
-        if levels is None:
-            rejection_reason = getattr(zone, "last_rejection_reason", None) or "invalid_risk"
-            self._log_autopsy("SIGNAL_REJECTED", {
-                "zone_id": zone.id,
-                "reason": rejection_reason,
-                "sl_source_attempted": "cluster" if cluster_boundary_price else "swing"
-            })
-            zone.last_rejection_reason = None
-            return
-
-        # ✅ ШАГ 4: Пост-проверка финального SL по обоим капам (ATR + процент)
-        max_distance_atr_mult = cluster_sl_cfg.get("max_distance_atr_mult", 3.0)
-        max_distance_pct = cluster_sl_cfg.get("max_cluster_distance_pct", 0.02)
-
-        sl_source = levels.get("sl_source", "unknown")
-        sl_dist = abs(levels["entry"] - levels["sl"])
-        final_sl_dist_atr = sl_dist / current_atr if current_atr > 0 else 0
-        final_sl_dist_pct = sl_dist / entry_price if entry_price > 0 else 0
-
-        # Логируем телеметрию по каждому сигналу
-        logger.info(f"📏 [{self.symbol}] SL distance: {sl_dist:.4f} "
-                    f"({final_sl_dist_atr:.1f} ATR, {final_sl_dist_pct:.2%}), "
-                    f"source={sl_source}, "
-                    f"caps: ATR≤{max_distance_atr_mult}, pct≤{max_distance_pct}")
-
-        sl_too_far = (final_sl_dist_atr > max_distance_atr_mult or 
-                      final_sl_dist_pct > max_distance_pct)
-
-        if sl_too_far:
-            if sl_source == "cluster":
-                # Кластер слишком далеко — пробуем swing fallback
-                logger.info(f"⚠️ [{self.symbol}] Cluster SL too far ({final_sl_dist_atr:.1f} ATR, "
-                            f"{final_sl_dist_pct:.2%}), trying swing fallback")
-                
-                levels = zone.calculate_sl_tp(
-                    entry_price, 
-                    self.sl_buffer_pct, 
-                    self.tp1_fraction,
-                    swing_sl_cfg=self.swing_sl_cfg,
-                    atr=current_atr,
-                    cluster_boundary_price=None,  # ← принудительно swing
-                    tick_size=tick_size,
-                    cluster_sl_cfg=cluster_sl_cfg,
-                    cluster_search_cfg=cluster_cfg
-                )
-                
-                if levels is None:
-                    self._log_autopsy("SIGNAL_REJECTED", {
-                        "zone_id": zone.id,
-                        "reason": "sl_too_far_both",
-                        "sl_source": "cluster→swing",
-                        "cluster_dist_atr": round(final_sl_dist_atr, 2),
-                        "cluster_dist_pct": round(final_sl_dist_pct, 4),
-                    })
+            # Проверка лимита активных паспортов
+            if self.monitor is not None and self.max_active_per_symbol > 0:
+                from execution.passport_manager import is_terminal
+                active = sum(1 for p in getattr(self.monitor, "active_passports", []) if getattr(p, "symbol", None) == self.symbol and not is_terminal(getattr(p, "status", "CLOSED")))
+                if active >= self.max_active_per_symbol:
+                    self._log_autopsy("SIGNAL_REJECTED", {"zone_id": zone.id, "reason": "soft_guard"})
                     return
+
+            # Проверка стены
+            wall_status = self._get_wall_status(zone)
+            if wall_status in ("GONE", "CONSUMED"):
+                await self._invalidate_zone(zone, "WALL_GONE" if wall_status == "GONE" else "WALL_CONSUMED")
+                return
+
+            # Проверка инструмента
+            if not self._check_instrument_filter(zone):
+                return
+
+            # Получение ATR
+            current_atr = self._get_current_atr()
+            if current_atr <= 0:
+                current_atr = 0.5
+            
+            # Расчёт дельты
+            delta_bounce = abs(zone.delta_bounce_snapshot)
+            delta_return = abs(zone.cumulative_delta - zone.delta_bounce_snapshot)
+            
+            extreme = zone.extreme_price if zone.extreme_price else zone.price
+            departure_usd = abs(extreme - zone.price)
+            departure_atr_mult = departure_usd / current_atr
+            
+            min_absolute_delta = max(10.0, current_atr * 0.05)
+            
+            # Фильтр weak_bounce_absolute
+            if delta_bounce < min_absolute_delta and departure_atr_mult < 2.0:
+                self._log_autopsy("SIGNAL_REJECTED", {"zone_id": zone.id, "reason": "weak_bounce_absolute", "delta_bounce": delta_bounce, "departure_atr_mult": departure_atr_mult})
+                return
+
+            # Фильтр weak_bounce_normalized
+            delta_bounce_usd = delta_bounce * zone.price
+            normalized_bounce = delta_bounce_usd / current_atr
+            
+            if normalized_bounce < 0.5:
+                self._log_autopsy("SIGNAL_REJECTED", {"zone_id": zone.id, "reason": "weak_bounce_normalized", "norm_delta": normalized_bounce})
+                return
+
+            # Фильтр aggressive_return
+            min_dar_ratio = 1.8
+            ratio = delta_bounce / max(delta_return, 1.0)
+            
+            if ratio < min_dar_ratio:
+                self._log_autopsy("SIGNAL_REJECTED", {"zone_id": zone.id, "reason": "aggressive_return", "dar_ratio": round(ratio, 2), "delta_return": delta_return})
+                return
                 
-                sl_source = "swing"
-                sl_dist = abs(levels["entry"] - levels["sl"])
-                final_sl_dist_atr = sl_dist / current_atr if current_atr > 0 else 0
-                final_sl_dist_pct = sl_dist / entry_price if entry_price > 0 else 0
+            if delta_return < 10.0:
+                logger.info(f"🎯 [{self.symbol}] Zone {zone.id} ИДЕАЛЬНЫЙ РЕТЕСТ: delta_return={delta_return:.1f}")
                 
-                logger.info(f"🔄 [{self.symbol}] Swing fallback: {sl_dist:.4f} "
-                            f"({final_sl_dist_atr:.1f} ATR, {final_sl_dist_pct:.2%})")
-                
-                # Проверяем swing по тем же капам
-                if final_sl_dist_atr > max_distance_atr_mult or final_sl_dist_pct > max_distance_pct:
+            logger.info(f"✅ [{self.symbol}] Zone {zone.id} ФИЛЬТР ДЕЛЬТЫ ПРОЙДЕН: bounce={delta_bounce:.1f}, return={delta_return:.1f}, DAR={ratio:.2f}")
+
+            # Установка снапшота стакана
+            if self._latest_ob_snapshot:
+                if hasattr(zone, 'set_orderbook_snapshot'):
+                    zone.set_orderbook_snapshot(self._latest_ob_snapshot)
+                else:
+                    logger.warning(f"⚠️ [{self.symbol}] Метод set_orderbook_snapshot не найден в GBZone")
+            else:
+                logger.warning(f"⚠️ [{self.symbol}] Нет актуального снапшота стакана для зоны {zone.id}. Кластерный SL будет недоступен.")
+
+            # Инициализация tick_size и offset
+            tick_size_map = {"SOLUSDT": 0.01, "BTCUSDT": 0.1, "ETHUSDT": 0.01, "LINKUSDT": 0.001, "BNBUSDT": 0.1, "AVAXUSDT": 0.01, "XRPUSDT": 0.0001}
+            tick_size = tick_size_map.get(self.symbol, 0.01)
+            
+            gb_cfg = self.config.get("trading", {}).get("strategies", {}).get("golden_bounce", {})
+            risk_cfg = gb_cfg.get("risk_management", {})
+            offset_ticks = risk_cfg.get("entry_offset_ticks", 0)
+            logger.info(f"[{self.symbol}] Entry offset: {offset_ticks} ticks, zone_price={zone.price}, limit_price будет рассчитан")
+
+            # Расчёт entry_price
+            if zone.trade_side == "LONG":
+                entry_price = zone.price + (tick_size * offset_ticks)
+            else:
+                entry_price = zone.price - (tick_size * offset_ticks)
+
+            # Конфигурация кластерного SL
+            cluster_search_cfg = self.config.get("trading", {}).get("cluster_search", {})
+            cluster_sl_cfg = self.config.get("trading", {}).get("cluster_sl", {})
+            instr_cfg = self.config.get("instruments", {}).get(self.symbol, {})
+
+            cluster_cfg = {
+                **cluster_search_cfg,
+                **cluster_sl_cfg,
+                "atr": current_atr,
+                "min_cluster_volume_usd": instr_cfg.get("min_cluster_volume_usd", 20000),
+            }
+
+            # Поиск кластера
+            cluster_boundary_price = zone.find_cluster_boundary(tick_size, cluster_cfg)
+            
+            zone.bar_history = self.bar_history
+            
+            # Расчёт SL/TP
+            levels = zone.calculate_sl_tp(
+                entry_price, 
+                self.sl_buffer_pct, 
+                self.tp1_fraction,
+                swing_sl_cfg=self.swing_sl_cfg,
+                atr=current_atr,
+                cluster_boundary_price=cluster_boundary_price,
+                tick_size=tick_size,
+                cluster_sl_cfg=cluster_sl_cfg,
+                cluster_search_cfg=cluster_cfg
+            )
+            
+            if levels is None:
+                rejection_reason = getattr(zone, "last_rejection_reason", None) or "invalid_risk"
+                self._log_autopsy("SIGNAL_REJECTED", {
+                    "zone_id": zone.id,
+                    "reason": rejection_reason,
+                    "sl_source_attempted": "cluster" if cluster_boundary_price else "swing"
+                })
+                zone.last_rejection_reason = None
+                return
+
+            # Проверка дистанции SL
+            max_distance_atr_mult = cluster_sl_cfg.get("max_distance_atr_mult", 3.0)
+            max_distance_pct = cluster_sl_cfg.get("max_cluster_distance_pct", 0.02)
+
+            sl_source = levels.get("sl_source", "unknown")
+            sl_dist = abs(levels["entry"] - levels["sl"])
+            final_sl_dist_atr = sl_dist / current_atr if current_atr > 0 else 0
+            final_sl_dist_pct = sl_dist / entry_price if entry_price > 0 else 0
+
+            logger.info(f"📏 [{self.symbol}] SL distance: {sl_dist:.4f} "
+                        f"({final_sl_dist_atr:.1f} ATR, {final_sl_dist_pct:.2%}), "
+                        f"source={sl_source}, "
+                        f"caps: ATR≤{max_distance_atr_mult}, pct≤{max_distance_pct}")
+
+            sl_too_far = (final_sl_dist_atr > max_distance_atr_mult or 
+                        final_sl_dist_pct > max_distance_pct)
+
+            if sl_too_far:
+                if sl_source == "cluster":
+                    logger.info(f"⚠️ [{self.symbol}] Cluster SL too far ({final_sl_dist_atr:.1f} ATR, "
+                                f"{final_sl_dist_pct:.2%}), trying swing fallback")
+                    
+                    levels = zone.calculate_sl_tp(
+                        entry_price, 
+                        self.sl_buffer_pct, 
+                        self.tp1_fraction,
+                        swing_sl_cfg=self.swing_sl_cfg,
+                        atr=current_atr,
+                        cluster_boundary_price=None,
+                        tick_size=tick_size,
+                        cluster_sl_cfg=cluster_sl_cfg,
+                        cluster_search_cfg=cluster_cfg
+                    )
+                    
+                    if levels is None:
+                        self._log_autopsy("SIGNAL_REJECTED", {
+                            "zone_id": zone.id,
+                            "reason": "sl_too_far_both",
+                            "sl_source": "cluster→swing",
+                            "cluster_dist_atr": round(final_sl_dist_atr, 2),
+                            "cluster_dist_pct": round(final_sl_dist_pct, 4),
+                        })
+                        return
+                    
+                    sl_source = "swing"
+                    sl_dist = abs(levels["entry"] - levels["sl"])
+                    final_sl_dist_atr = sl_dist / current_atr if current_atr > 0 else 0
+                    final_sl_dist_pct = sl_dist / entry_price if entry_price > 0 else 0
+                    
+                    logger.info(f"🔄 [{self.symbol}] Swing fallback: {sl_dist:.4f} "
+                                f"({final_sl_dist_atr:.1f} ATR, {final_sl_dist_pct:.2%})")
+                    
+                    if final_sl_dist_atr > max_distance_atr_mult or final_sl_dist_pct > max_distance_pct:
+                        self._log_autopsy("SIGNAL_REJECTED", {
+                            "zone_id": zone.id,
+                            "reason": "sl_too_far_both",
+                            "sl_source": "swing",
+                            "final_sl_dist_atr": round(final_sl_dist_atr, 2),
+                            "final_sl_dist_pct": round(final_sl_dist_pct, 4),
+                        })
+                        return
+                else:
                     self._log_autopsy("SIGNAL_REJECTED", {
                         "zone_id": zone.id,
-                        "reason": "sl_too_far_both",
-                        "sl_source": "swing",
+                        "reason": "sl_too_far",
+                        "sl_source": sl_source,
                         "final_sl_dist_atr": round(final_sl_dist_atr, 2),
                         "final_sl_dist_pct": round(final_sl_dist_pct, 4),
                     })
                     return
-            else:
-                # Swing изначально слишком далеко — пропускаем сделку
-                self._log_autopsy("SIGNAL_REJECTED", {
-                    "zone_id": zone.id,
-                    "reason": "sl_too_far",
-                    "sl_source": sl_source,
-                    "final_sl_dist_atr": round(final_sl_dist_atr, 2),
-                    "final_sl_dist_pct": round(final_sl_dist_pct, 4),
-                })
+
+            # Финальная проверка R:R
+            sl_dist = abs(levels["entry"] - levels["sl"])
+            tp1_dist = abs(levels["tp1"] - levels["entry"])
+            tp2_dist = abs(levels["tp2"] - levels["entry"])
+
+            if sl_dist <= 0:
+                self._log_autopsy("SIGNAL_REJECTED", {"zone_id": zone.id, "reason": "zero_sl_distance"})
                 return
 
-        sl_dist = abs(levels["entry"] - levels["sl"])
-        tp2_dist = abs(levels["tp2"] - levels["entry"])
+            # Проверка TP2 R:R
+            rr_ratio = tp2_dist / sl_dist
+            if rr_ratio < self.min_rr_ratio:
+                self._log_autopsy("SIGNAL_REJECTED", {"zone_id": zone.id, "reason": "poor_RR_ratio", "rr_ratio": round(rr_ratio, 3)})
+                return
 
-        if sl_dist <= 0:
-            self._log_autopsy("SIGNAL_REJECTED", {"zone_id": zone.id, "reason": "zero_sl_distance"})
-            return
+            # ✅ НОВОЕ: Проверка TP1 R:R
+            rr_tp1 = tp1_dist / sl_dist
+            if rr_tp1 < 1.0:
+                self._log_autopsy("SIGNAL_REJECTED", {"zone_id": zone.id, "reason": "rr_tp1_too_low", "rr_tp1": round(rr_tp1, 3)})
+                return
 
-        rr_ratio = tp2_dist / sl_dist
-        if rr_ratio < self.min_rr_ratio:
-            self._log_autopsy("SIGNAL_REJECTED", {"zone_id": zone.id, "reason": "poor_RR_ratio", "rr_ratio": round(rr_ratio, 3)})
-            return
-
-        logger.info(f"✅ [{self.symbol}] Zone {zone.id} ПРОШЛА ВСЕ ФИЛЬТРЫ! Создаем паспорт...")
-        self._last_signal_attempt = now
-        self._passport_attempts.append(now)
-        self._passport_attempts = [t for t in self._passport_attempts if (now - t).total_seconds() < 3600]
-        
-        await self._create_passport(zone, levels, False)
+            logger.info(f"✅ [{self.symbol}] Zone {zone.id} ПРОШЛА ВСЕ ФИЛЬТРЫ! Создаем паспорт...")
+            self._last_signal_attempt = now
+            self._passport_attempts.append(now)
+            self._passport_attempts = [t for t in self._passport_attempts if (now - t).total_seconds() < 3600]
+            
+            await self._create_passport(zone, levels, False)
+            
+        except Exception as e:
+            logger.error(f"❌ [{self.symbol}] Ошибка в _evaluate_signal: {e}", exc_info=True)
+            self._log_autopsy("SIGNAL_REJECTED", {"zone_id": zone.id, "reason": "exception", "error": str(e)})
 
     def _get_wall_status(self, zone: GBZone) -> str: return zone.wall_status
 
