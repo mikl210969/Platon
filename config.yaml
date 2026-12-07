@@ -52,15 +52,19 @@ trading:
 
   cluster_sl:
     enabled: true
-    buffer_atr_mult: 0.1
+    buffer_atr_mult: 0.3
     buffer_min_ticks: 3
-    buffer_cold_start_ticks: 5
+    min_distance_atr_mult: 1.2
     max_distance_atr_mult: 3.0
     max_cluster_distance_pct: 0.02
-    use_hvn_validation: true
-    hvn_max_age_sec: 1800
-    hvn_match_tolerance_ticks: 10
     tp_buffer_ticks: 3
+    k_median: 4
+    break_coefficient: 3.0
+    quick_signal_coefficient: 2.0
+    min_liquid_levels: 3
+    min_liquid_width_ticks: 5
+    max_liquid_volume_pct: 0.10
+    min_cluster_volume_usd: 20000
 
   instrument_filters:
     BTCUSDT: { type: return_bars_max, threshold: 6 }

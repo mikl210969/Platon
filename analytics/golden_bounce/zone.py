@@ -463,9 +463,19 @@ class GBZone:
         return result
 
     def _calculate_cluster_sl(self, current_entry_price: float, cluster_boundary_price: float,
-                              tick_size: float, atr: float, cfg: Optional[dict] = None,
-                              cluster_search_cfg: Optional[dict] = None) -> Optional[dict]:
+                            tick_size: float, atr: float, cfg: Optional[dict] = None,
+                            cluster_search_cfg: Optional[dict] = None) -> Optional[dict]:
+        """
+        SL по границе кластера ликвидности.
+        Возвращает None, если SL слишком близко к entry или ATR не готов —
+        вызывающий calculate_sl_tp делает fallback на swing.
+        """
         self.last_rejection_reason = None
+
+        # ✅ Guard: без ATR минимальную дистанцию проверить нельзя
+        if atr is None or atr <= 0:
+            logger.info(f"⚠️ [{self.symbol}] Cluster SL skipped: ATR not ready (atr={atr})")
+            return None
 
         if cfg is None:
             cfg = {}
@@ -473,6 +483,7 @@ class GBZone:
         buffer_min_ticks = cfg.get("buffer_min_ticks", 3)
         tp1_mult = cfg.get("tp1_mult", 1.0)
         tp2_mult = cfg.get("tp2_mult", 2.0)
+        min_distance_atr_mult = cfg.get("min_distance_atr_mult", 1.2)
 
         buffer_price = max(buffer_atr_mult * atr, buffer_min_ticks * tick_size)
 
@@ -496,12 +507,21 @@ class GBZone:
             tp1 = current_entry_price - sl_distance * tp1_mult
             tp2 = current_entry_price - sl_distance * tp2_mult
 
+        # ✅ Проверка минимальной дистанции SL от entry
+        min_sl_distance = min_distance_atr_mult * atr
+        if sl_distance < min_sl_distance:
+            logger.info(f"⚠️ [{self.symbol}] Cluster SL too close: {sl_distance:.4f} < {min_sl_distance:.4f} "
+                        f"({min_distance_atr_mult} ATR), fallback to swing")
+            return None
+
+        # Округление SL в сторону увеличения риска
         if lng:
             sl = math.floor(sl / tick_size) * tick_size
         else:
             sl = math.ceil(sl / tick_size) * tick_size
 
-        logger.info(f"🛡️ [{self.symbol}] Cluster SL: {sl:.4f} (boundary={cluster_boundary_price:.4f}, buffer={buffer_price:.4f})")
+        logger.info(f"🛡️ [{self.symbol}] Cluster SL: {sl:.4f} (boundary={cluster_boundary_price:.4f}, "
+                    f"buffer={buffer_price:.4f}, distance={sl_distance:.4f} = {sl_distance/atr:.2f} ATR)")
 
         opposite_result = self._check_opposite_cluster(
             current_entry_price, tp1, tp2, tick_size,
@@ -511,13 +531,14 @@ class GBZone:
         if opposite_result.get("skip_reason"):
             logger.info(f"ℹ️ [{self.symbol}] Opposite cluster check skipped: {opposite_result['skip_reason']}")
         else:
-            if opposite_result["tp1_blocked"]:
+            if opposite_result.get("tp1_blocked"):
                 self.last_rejection_reason = "tp1_blocked_by_opposite_cluster"
                 logger.warning(f"🚫 [{self.symbol}] Trade rejected: TP1 blocked by opposite cluster")
                 return None
 
-            if opposite_result["tp2_shift"] is not None:
-                tp2 = opposite_result["tp2_shift"]
+            tp2_shift = opposite_result.get("tp2_shift")
+            if tp2_shift is not None:
+                tp2 = tp2_shift
 
                 if lng and tp2 <= tp1:
                     self.last_rejection_reason = "tp2_shifted_below_tp1"
@@ -550,9 +571,9 @@ class GBZone:
             "departure_abs": abs(self.price - (self.extreme_price or self.price)),
             "sl_source": "cluster",
             "cluster_boundary_price": cluster_boundary_price,
-            "opposite_cluster_found": opposite_result["found"],
-            "opposite_cluster_price": opposite_result["price"],
-            "tp2_shifted": opposite_result["tp2_shift"] is not None
+            "opposite_cluster_found": opposite_result.get("found", False),
+            "opposite_cluster_price": opposite_result.get("price"),
+            "tp2_shifted": opposite_result.get("tp2_shift") is not None
         }
 
     def calculate_sl_tp(self, current_entry_price: float, sl_buffer_pct: float = 0.002,
