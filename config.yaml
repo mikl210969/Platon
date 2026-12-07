@@ -1,4 +1,4 @@
-# Конфигурация платформы PLATO V22132
+# Конфигурация платформы PLATO V2213221
 # Версия: Golden Bounce & Retest (v3.4 Cluster SL + Tight Entry)
 # Обновлено: entry_offset_ticks=1, entry_order_ttl_sec=60
 
@@ -82,7 +82,7 @@ trading:
         min_rr_ratio: 1.0
         risk_slippage_mult: 1.2
         fee_rate: 0.0004
-        entry_offset_ticks: 2
+        entry_offset_ticks: 0
 
       session_multipliers:
         asian_night: { k_wall: 2.5, k_atr_sl_buffer: 1.0, k_atr_retracement: 1.2, k_delta: 0.8 }
