@@ -556,10 +556,6 @@ class GoldenBounceStrategy:
 
                     # ✅ ДВУХФАЗНАЯ ПРОВЕРКА ВОЗВРАТА
                     
-                    # Инициализация фазы (если нет)
-                    if not hasattr(zone, 'return_phase'):
-                        zone.return_phase = 1
-                    
                     # Фаза 1: широкий коридор (0.5 ATR от стены, мин 10 тиков)
                     phase1_width = max(current_atr * 0.5, tick_size * 10)
                     in_phase1 = (hp - phase1_width) <= current_price <= (hp + phase1_width)
@@ -570,19 +566,20 @@ class GoldenBounceStrategy:
                         continue
                     
                     if zone.return_phase == 1:
-                        # Фаза 1: проверяем агрессивность возврата
+                        # Фаза 1: проверяем агрессивность возврата через DAR (безразмерная метрика)
+                        bounce_delta = abs(zone.delta_bounce_snapshot)
                         return_delta = abs(zone.cumulative_delta - zone.delta_bounce_snapshot)
-                        normalized_return = return_delta / current_atr if current_atr > 0 else 0
-                        
-                        if normalized_return > 1.5:
-                            # Агрессивный возврат — отклоняем
-                            logger.info(f"⚠️ [{self.symbol}] Агрессивный возврат: {normalized_return:.2f} ATR > 1.5, invalidate")
+                        dar = bounce_delta / max(return_delta, 1.0)
+
+                        if dar < 1.0:
+                            # Возвратная дельта >= bounce-дельты → явно агрессивный возврат → стену пробьют
+                            logger.info(f"⚠️ [{self.symbol}] Агрессивный возврат: DAR={dar:.2f} < 1.0, invalidate")
                             await self._invalidate_zone(zone, "AGGRESSIVE_RETURN")
                             continue
                         
                         # Фаза 1 пройдена — переходим к Фазе 2
                         zone.return_phase = 2
-                        logger.info(f"✅ [{self.symbol}] Фаза 1 пройдена: return_delta={normalized_return:.2f} ATR, переходим к Фазе 2")
+                        logger.info(f"✅ [{self.symbol}] Фаза 1 пройдена: DAR={dar:.2f}, переходим к Фазе 2")
                     
                     # Фаза 2: узкий коридор (0.1 ATR от стены, мин 3 тика)
                     phase2_width = max(current_atr * 0.1, tick_size * 3)
