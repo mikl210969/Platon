@@ -281,6 +281,16 @@ class GBZone:
     def find_cluster_boundary(self, tick_size: float, cfg: Optional[dict] = None,
                               start_price: Optional[float] = None,
                               scan_side: Optional[str] = None) -> Optional[float]:
+        """
+        Ищет зону плотности в стакане (скопление крупных лимиток).
+        Возвращает дальний край зоны — правильная граница для SL.
+        
+        Логика:
+        1. Окно сканирования = 0.1% от цены (мин 5 тиков, макс 20 тиков)
+        2. Скользящим окном ищем окно с максимальным суммарным объёмом
+        3. Порог: объём > медиана × 2.5 И объём > min_cluster_volume_usd
+        4. Возвращаем дальний край окна (за кластером)
+        """
         logger.info(f"🔎 [{self.symbol}] find_cluster_boundary вызван: side={self.side}, snapshot={'есть' if self.orderbook_snapshot else 'НЕТ'}, start={start_price}, scan={scan_side}")
         
         if not self.orderbook_snapshot:
@@ -289,14 +299,15 @@ class GBZone:
 
         if cfg is None:
             cfg = {}
-        k_median = cfg.get("k_median", 4)
-        break_coefficient = cfg.get("break_coefficient", 3.0)
-        quick_signal_coefficient = cfg.get("quick_signal_coefficient", 2.0)
-        min_liquid_levels = cfg.get("min_liquid_levels", 3)
-        min_liquid_width_ticks = cfg.get("min_liquid_width_ticks", 5)
-        max_liquid_volume_pct = cfg.get("max_liquid_volume_pct", 0.10)
+        
+        # ✅ НОВЫЕ ПАРАМЕТРЫ для поиска плотности
+        window_width_pct = cfg.get("window_width_pct", 0.001)  # 0.1% от цены
+        min_window_ticks = cfg.get("min_window_ticks", 5)
+        max_window_ticks = cfg.get("max_window_ticks", 20)
+        volume_threshold_mult = cfg.get("volume_threshold_mult", 2.5)  # медиана × 2.5
         min_cluster_volume_usd = cfg.get("min_cluster_volume_usd", 20000)
-
+        
+        # Ограничение дальности сканирования (старые параметры, оставляем для совместимости)
         max_distance_atr_mult = cfg.get("max_distance_atr_mult", 3.0)
         max_distance_pct = cfg.get("max_cluster_distance_pct", 0.02)
         atr = cfg.get("atr")
@@ -315,85 +326,103 @@ class GBZone:
         parsed_levels = [(float(p), float(v)) for p, v in levels]
 
         effective_start = start_price if start_price is not None else self.price
+        
+        # Находим индекс начала сканирования
         start_idx = 0
-
         if scan_side == "ask" or (scan_side is None and self.side == "ask"):
+            # Для SHORT: ищем ABOVE зоны (ask-уровни выше цены)
             for i, (p, v) in enumerate(parsed_levels):
                 if p >= effective_start:
                     start_idx = i
                     break
         else:
+            # Для LONG: ищем BELOW зоны (bid-уровни ниже цены)
             for i, (p, v) in enumerate(parsed_levels):
                 if p <= effective_start:
                     start_idx = i
                     break
 
+        # Определяем максимальное расстояние сканирования
         if atr and atr > 0:
             max_distance = min(atr * max_distance_atr_mult, effective_start * max_distance_pct)
         else:
             max_distance = effective_start * max_distance_pct
+        
         logger.info(f"📏 [{self.symbol}] scan window: {max_distance:.4f} "
                     f"(atr×{max_distance_atr_mult}={atr * max_distance_atr_mult if atr else 'N/A'}, "
                     f"pct×{max_distance_pct}={effective_start * max_distance_pct:.4f})")
 
-        cluster_volume_usd = 0.0
-        prev_volumes = []
+        # ✅ Вычисляем ширину окна в тиках
+        window_width_ticks = max(min_window_ticks, 
+                                  min(max_window_ticks, 
+                                      int(effective_start * window_width_pct / tick_size)))
+        window_width_price = window_width_ticks * tick_size
+        
+        logger.info(f"📐 [{self.symbol}] window width: {window_width_ticks} ticks ({window_width_price:.4f})")
 
-        is_liquid_zone = False
-        liquid_zone_volume_usd = 0.0
-        liquid_levels_count = 0
-        first_liquid_price: Optional[float] = None
-
+        # ✅ Скользящее окно: ищем окно с максимальным суммарным объёмом
+        best_window = None
+        best_volume_usd = 0.0
+        all_window_volumes = []
+        
         for i in range(start_idx, len(parsed_levels)):
             price, vol = parsed_levels[i]
-            vol_usd = vol * price
-
+            
+            # Проверяем, не вышли ли за максимальное расстояние
             if abs(price - effective_start) > max_distance:
-                logger.info(f"⚠️ [{self.symbol}] cluster_not_found_in_window: "
-                            f"прошли {max_distance:.4f} от {effective_start:.4f}, "
-                            f"cluster_vol=${cluster_volume_usd:.0f}, уровней просканировано: {i - start_idx}")
+                break
+            
+            # Собираем уровни в окно
+            window_levels = []
+            for j in range(i, len(parsed_levels)):
+                p2, v2 = parsed_levels[j]
+                if abs(p2 - price) <= window_width_price:
+                    window_levels.append((p2, v2))
+                else:
+                    break
+            
+            if len(window_levels) < min_window_ticks:
+                continue
+            
+            # Считаем суммарный объём окна
+            window_volume_usd = sum(v * p for p, v in window_levels)
+            all_window_volumes.append(window_volume_usd)
+            
+            # Проверяем, лучше ли это окно текущего лучшего
+            if window_volume_usd > best_volume_usd:
+                best_window = window_levels
+                best_volume_usd = window_volume_usd
+        
+        if not best_window:
+            logger.info(f"⚠️ [{self.symbol}] find_cluster_boundary: окна не найдены")
+            return None
+        
+        # ✅ Проверяем порог: медиана × threshold
+        if len(all_window_volumes) > 0:
+            median_volume = sorted(all_window_volumes)[len(all_window_volumes) // 2]
+            threshold_volume = median_volume * volume_threshold_mult
+            
+            logger.info(f"📊 [{self.symbol}] best window: vol=${best_volume_usd:.0f}, "
+                       f"median=${median_volume:.0f}, threshold=${threshold_volume:.0f}")
+            
+            if best_volume_usd < threshold_volume:
+                logger.info(f"⚠️ [{self.symbol}] find_cluster_boundary: объём окна ${best_volume_usd:.0f} < порога ${threshold_volume:.0f}")
                 return None
-
-            if not is_liquid_zone:
-                cluster_volume_usd += vol_usd
-                prev_volumes.append(vol_usd)
-                if len(prev_volumes) > k_median:
-                    prev_volumes.pop(0)
-
-                if len(prev_volumes) >= k_median:
-                    median_vol = sorted(prev_volumes)[len(prev_volumes) // 2]
-                    prev_vol_usd = parsed_levels[i-1][1] * parsed_levels[i-1][0] if i > start_idx else median_vol
-
-                    is_quick_break = vol_usd < (prev_vol_usd / quick_signal_coefficient)
-                    is_median_break = vol_usd < (median_vol / break_coefficient)
-
-                    if is_quick_break or is_median_break:
-                        is_liquid_zone = True
-                        liquid_zone_volume_usd = vol_usd
-                        liquid_levels_count = 1
-                        first_liquid_price = price
-            else:
-                if first_liquid_price is None:
-                    first_liquid_price = price
-
-                liquid_zone_volume_usd += vol_usd
-                liquid_levels_count += 1
-                current_width_ticks = abs(price - first_liquid_price) / tick_size
-
-                if (liquid_levels_count >= min_liquid_levels and
-                    current_width_ticks >= min_liquid_width_ticks and
-                    liquid_zone_volume_usd < (cluster_volume_usd * max_liquid_volume_pct)):
-
-                    if cluster_volume_usd >= min_cluster_volume_usd:
-                        logger.info(f"🔍 [{self.symbol}] Cluster boundary at {price:.4f}, "
-                                    f"vol=${cluster_volume_usd:.0f}, width={current_width_ticks:.1f} ticks")
-                        return price
-                    else:
-                        logger.info(f"⚠️ [{self.symbol}] Cluster invalid (vol=${cluster_volume_usd:.0f} < ${min_cluster_volume_usd})")
-                        return None
-
-        logger.info(f"⚠️ [{self.symbol}] find_cluster_boundary вернул None: просканировано {len(parsed_levels) - start_idx} уровней в окне, cluster_vol=${cluster_volume_usd:.0f}")
-        return None
+            
+            if best_volume_usd < min_cluster_volume_usd:
+                logger.info(f"⚠️ [{self.symbol}] find_cluster_boundary: объём окна ${best_volume_usd:.0f} < минимума ${min_cluster_volume_usd}")
+                return None
+        
+        # ✅ Возвращаем дальний край окна (правильная граница для SL)
+        far_edge_price = best_window[-1][0]
+        near_edge_price = best_window[0][0]
+        width_ticks = len(best_window)
+        
+        logger.info(f"🔍 [{self.symbol}] Cluster boundary at {far_edge_price:.4f}, "
+                   f"vol=${best_volume_usd:.0f}, width={width_ticks} ticks, "
+                   f"near={near_edge_price:.4f}, far={far_edge_price:.4f}")
+        
+        return far_edge_price
 
     def _check_opposite_cluster(self, entry_price: float, tp1: float, tp2: float,
                                 tick_size: float, cfg: Optional[dict] = None,
