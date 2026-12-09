@@ -245,9 +245,47 @@ class GBZone:
         if touch_time is None or self.departure_confirmed_at is None:
             return None
         
-        seconds = (touch_time - self.departure_confirmed_at).total_seconds()
+        # ✅ ИСПРАВЛЕНО: departure_confirmed_at позже touch_time
+        seconds = (self.departure_confirmed_at - touch_time).total_seconds()
         return int(seconds / 300)
 
+    def calculate_bounce_to_return_ratio(self) -> Optional[float]:
+        """
+        Отношение скорости отскока к скорости возврата.
+        ratio > 1.0 = хороший setup (отскок сильнее возврата)
+        ratio < 1.0 = плохой setup (возврат сильнее отскока)
+        """
+        if self.departure_confirmed_at is None or self.extreme_price is None:
+            return None
+        
+        if self.wall_touch_time is None:
+            return None
+        
+        # Расстояние отскока
+        bounce_distance = abs(self.extreme_price - self.price)
+        if bounce_distance == 0:
+            return None
+        
+        # Время отскока в барах (5 мин)
+        bounce_seconds = (self.departure_confirmed_at - self.wall_touch_time).total_seconds()
+        bounce_bars = bounce_seconds / 300.0
+        if bounce_bars == 0:
+            return None
+        
+        # Время возврата в барах
+        return_bars = self.calculate_return_bars()
+        if return_bars is None or return_bars == 0:
+            return None
+        
+        # Скорости в ATR/бар
+        bounce_velocity = bounce_distance / bounce_bars / self.atr_at_creation
+        return_velocity = bounce_distance / return_bars / self.atr_at_creation
+        
+        if return_velocity == 0:
+            return None
+        
+        return bounce_velocity / return_velocity
+    
     def update_cumulative_delta(self, signed_delta: float):
         self.cumulative_delta += signed_delta
 

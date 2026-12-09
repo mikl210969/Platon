@@ -90,6 +90,8 @@ class GoldenBounceStrategy:
         self.entry_order_ttl_sec = float(health.get("entry_order_ttl_sec", 600))
         self.min_departure_atr_mult = float(health.get("min_departure_atr_mult", 0.8))
         self.sl_buffer_pct = float(health.get("sl_buffer_pct", 0.002))
+        self.min_bounce_to_return_ratio = float(health.get("min_bounce_to_return_ratio", 1.0))
+        self.return_filter_enabled = health.get("return_filter_enabled", True)
         self.tp1_fraction = float(health.get("tp1_fraction", 0.5))
 
         regime_cfg = self.config.get("trading", {}).get("strategies", {}).get("golden_bounce", {}).get("regime_shift", {})
@@ -672,6 +674,22 @@ class GoldenBounceStrategy:
             if self.monitor is not None and self.monitor.has_active_position(self.symbol):
                 self._log_autopsy("SIGNAL_REJECTED", {"zone_id": zone.id, "reason": "position_exists_on_exchange"})
                 return
+
+            # ✅ ФИЛЬТР: bounce_to_return_ratio
+            if getattr(self, 'return_filter_enabled', True):
+                ratio = zone.calculate_bounce_to_return_ratio()
+                if ratio is not None:
+                    if ratio < self.min_bounce_to_return_ratio:
+                        self._log_autopsy("SIGNAL_REJECTED", {
+                            "zone_id": zone.id,
+                            "reason": "weak_bounce_strong_return",
+                            "ratio": round(ratio, 2),
+                            "threshold": self.min_bounce_to_return_ratio
+                        })
+                        logger.info(f"⚠️ [{self.symbol}] BOUNCE_RATIO FILTER: ratio={ratio:.2f} < {self.min_bounce_to_return_ratio}, reject")
+                        return
+                    else:
+                        logger.info(f"✅ [{self.symbol}] BOUNCE_RATIO FILTER PASSED: ratio={ratio:.2f}")
 
             # Проверка лимита активных паспортов
             if self.monitor is not None and self.max_active_per_symbol > 0:
