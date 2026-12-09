@@ -141,10 +141,15 @@ class VolumeProfile:
         ts = timestamp_ms / 1000.0
         self.buckets[bucket].append((ts, qty))
         
+        # Очистка старых записей
         cutoff = ts - self.max_age
         self.buckets[bucket] = [(t, v) for t, v in self.buckets[bucket] if t >= cutoff]
-        if not self.buckets[bucket]:
-            del self.buckets[bucket]
+        
+        # Удаляем пустые buckets (оптимизация памяти)
+        if len(self.buckets) > 500:
+            empty_keys = [k for k, v in self.buckets.items() if not v]
+            for k in empty_keys[:100]:
+                del self.buckets[k]
     
     def _aggregate(self) -> Dict[float, float]:
         return {round(price, 2): sum(v for _, v in trades) for price, trades in self.buckets.items()}
