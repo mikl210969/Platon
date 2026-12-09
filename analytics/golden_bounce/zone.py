@@ -274,8 +274,10 @@ class GBZone:
         
         # Время возврата в барах
         return_bars = self.calculate_return_bars()
-        if return_bars is None or return_bars == 0:
+        if return_bars is None:
             return None
+        if return_bars == 0:
+            return 0.0  # мгновенный возврат → ratio=0 → фильтр отсечёт
         
         # Скорости в ATR/бар
         bounce_velocity = bounce_distance / bounce_bars / self.atr_at_creation
