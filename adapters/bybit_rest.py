@@ -12,7 +12,7 @@ from typing import Optional, Any, Dict
 from urllib.parse import urlencode
 
 class BybitRestClient:
-    def __init__(self, api_key: str, api_secret: str, base_url: str, recv_window: int = 5000):
+    def __init__(self, api_key: str, api_secret: str, base_url: str, recv_window: int = 30000):
         self.api_key = api_key
         self.api_secret = api_secret
         self.base_url = base_url
@@ -178,7 +178,7 @@ class BybitRestClient:
         result = await self._request("GET", "/v5/execution/list", params, signed=True)
         return result.get("list", [])
 
-    async def start_periodic_sync(self, interval_sec: int = 300):
+    async def start_periodic_sync(self, interval_sec: int = 60):
         """Фоновая задача: обновляет time_offset каждые 5 минут."""
         import asyncio
         import logging
