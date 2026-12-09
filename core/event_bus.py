@@ -2,6 +2,7 @@
 Event Bus — центральный механизм обмена событиями.
 ✅ publish — async: все 18 await-вызовов работают корректно.
 ✅ Утечка памяти: _message_log ограничен 1000 событий.
+✅ Алиас get_all_event_names для совместимости с main.py.
 """
 
 import asyncio
@@ -60,3 +61,7 @@ class EventBus:
     def get_events(self) -> List[str]:
         """Вернуть список всех событий, на которые есть подписчики."""
         return list(self._subscribers.keys())
+
+    def get_all_event_names(self) -> List[str]:
+        """Алиас для совместимости с main.py."""
+        return self.get_events()
