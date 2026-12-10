@@ -34,7 +34,7 @@ trading:
   
   swing_sl:
     enabled: true
-    swing_n: 3              # было 5
+    swing_n: 3
     swing_window: 48
     sl_buffer_atr_mult: 0.5
     tp1_mult: 1.0
@@ -68,13 +68,7 @@ trading:
     min_cluster_volume_usd: 20000
 
   instrument_filters:
-    BTCUSDT: { type: return_bars_max, threshold: 6 }
     XRPUSDT: { type: delta_agree, threshold: 50 }
-    SOLUSDT: { type: return_bars_max, threshold: 6 }
-    BNBUSDT: { type: return_bars_max, threshold: 6 }
-    AVAXUSDT: { type: return_bars_max, threshold: 6 }
-    ETHUSDT: { type: return_bars_max, threshold: 6 }
-    LINKUSDT: { type: return_bars_max, threshold: 6 }
   
   orders:
     breakeven_after_tp1: false
