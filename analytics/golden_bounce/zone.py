@@ -225,15 +225,17 @@ class GBZone:
         return False
 
     def calculate_return_bars(self) -> Optional[int]:
-        touch_time = self.wall_touch_time or getattr(self, 'corridor_entry_time', None)
-        
-        if touch_time is None or self.departure_confirmed_at is None:
+        """
+        Сколько 5-минутных свечей прошло от касания стены до отскока.
+        Использует created_at как время касания (wall_touch_time багует — ставится при RETURNING).
+        """
+        if self.created_at is None or self.departure_confirmed_at is None:
             return None
         
-        # ✅ ЗАЩИТА: departure_confirmed_at должен быть позже touch_time
-        seconds = (self.departure_confirmed_at - touch_time).total_seconds()
+        seconds = (self.departure_confirmed_at - self.created_at).total_seconds()
         if seconds < 0:
-            logger.warning(f"⚠️ [{self.symbol}] Zone {self.id}: отрицательное время отскока {seconds:.0f}с, touch={touch_time}, departure={self.departure_confirmed_at}")
+            logger.warning(f"⚠️ [{self.symbol}] Zone {self.id}: отрицательное время отскока {seconds:.0f}с, "
+                          f"created={self.created_at}, departure={self.departure_confirmed_at}")
             return None
         return int(seconds / 300)
 
@@ -253,10 +255,10 @@ class GBZone:
             logger.debug(f"🔍 [{self.symbol}] Zone {self.id}: extreme_price=None → ratio=None")
             return None
         
-        # Проверка 2: есть ли время касания стены
-        touch_time = self.wall_touch_time or getattr(self, 'corridor_entry_time', None)
-        if touch_time is None:
-            logger.debug(f"🔍 [{self.symbol}] Zone {self.id}: wall_touch_time=None → ratio=None")
+        # ✅ ИСПРАВЛЕНО: используем created_at вместо wall_touch_time
+        # wall_touch_time багует — устанавливается при RETURNING, а не при касании
+        if self.created_at is None:
+            logger.debug(f"🔍 [{self.symbol}] Zone {self.id}: created_at=None → ratio=None")
             return None
         
         # Проверка 3: расстояние отскока
@@ -265,8 +267,8 @@ class GBZone:
             logger.debug(f"🔍 [{self.symbol}] Zone {self.id}: bounce_distance=0 → ratio=None")
             return None
         
-        # Проверка 4: время отскока в барах
-        bounce_seconds = (self.departure_confirmed_at - touch_time).total_seconds()
+        # Проверка 4: время отскока в барах (от касания до отскока)
+        bounce_seconds = (self.departure_confirmed_at - self.created_at).total_seconds()
         if bounce_seconds <= 0:
             logger.warning(f"⚠️ [{self.symbol}] Zone {self.id}: bounce_seconds={bounce_seconds:.0f} ≤ 0 → ratio=None")
             return None
@@ -308,7 +310,7 @@ class GBZone:
                    f"return_vel={return_velocity:.2f} ATR/бар)")
         
         return ratio
-    
+        
     def update_cumulative_delta(self, signed_delta: float):
         self.cumulative_delta += signed_delta
 
