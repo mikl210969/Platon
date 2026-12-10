@@ -616,6 +616,8 @@ class GoldenBounceStrategy:
         self._save_active_zones()
 
     def _check_instrument_filter(self, zone: GBZone) -> bool:
+        if not self.instrument_filters:
+            return True
         instr_filter = self.instrument_filters.get(self.symbol)
         if not instr_filter:
             return True
