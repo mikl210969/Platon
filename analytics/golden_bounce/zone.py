@@ -2,6 +2,7 @@
 GB Zone — торговая зона стратегии Golden Bounce2132.
 Логика: ОТСКАК от стены (не пробой). Версия: Кумулятивная дельта + 48ч TTL.
 v3.4 (Шаг 1-7): снапшот стакана, кластерный SL, встречный кластер, телеметрия autopsy.
+v3.5: bounce_to_return_ratio filter с логированием.
 """
 
 import math
@@ -55,9 +56,8 @@ class GBZone:
     delta_bounce_snapshot: float = 0.0
     wall_touch_time: Optional[datetime] = None
     corridor_entry_time: Optional[datetime] = None
-    return_phase: int = 1  # Фаза возврата: 1 (широкий коридор) → 2 (узкий коридор)
+    return_phase: int = 1
 
-    # ✅ Подтверждение отскока свечами
     red_candles_below_wall: int = 0
     last_low_below_wall: float = 0.0
     bounce_confirmed_by_candles: bool = False
@@ -125,19 +125,12 @@ class GBZone:
         return self.price - actual_distance if self.side == "bid" else self.price + actual_distance
 
     def check_bounce_candles(self, bar: Dict) -> bool:
-        """
-        Проверяет подтверждение отскока по свечам.
-        Требует: 2+ свечи в нужном направлении с обновлением экстремумов.
-        Doji (close == open) — нейтральная, не сбрасывает счётчик.
-        """
         if self.status != ZoneStatus.CONFIRMED:
             return False
         
         logger.info(f"🕯️ [{self.symbol}] Zone {self.id} ({self.trade_side}) @ {self.price}: bar close={bar['close']}, open={bar['open']}, low={bar['low']}, high={bar['high']}, red_candles={self.red_candles_below_wall}")
         
-        # Для SHORT (ask): стена сверху, цена должна уйти вниз
         if self.side == "ask":
-            # Свеча должна закрыться ниже стены
             if bar["close"] >= self.price:
                 if self.red_candles_below_wall > 0:
                     logger.info(f"❌ [{self.symbol}] Zone {self.id}: свеча закрылась выше стены {self.price}, сброс счётчика")
@@ -145,9 +138,7 @@ class GBZone:
                 self.last_low_below_wall = 0.0
                 return False
             
-            # Проверяем цвет свечи
             if bar["close"] < bar["open"]:
-                # Красная свеча — считаем
                 if self.last_low_below_wall == 0.0 or bar["low"] < self.last_low_below_wall:
                     self.red_candles_below_wall += 1
                     self.last_low_below_wall = bar["low"]
@@ -162,15 +153,12 @@ class GBZone:
                     self.red_candles_below_wall = 0
                     self.last_low_below_wall = 0.0
             elif bar["close"] > bar["open"]:
-                # Зелёная свеча — сброс
                 logger.info(f"❌ [{self.symbol}] Zone {self.id}: зелёная свеча, сброс счётчика")
                 self.red_candles_below_wall = 0
                 self.last_low_below_wall = 0.0
             else:
-                # Doji (close == open) — нейтральная, не сбрасываем
                 logger.info(f"⏸️ [{self.symbol}] Zone {self.id}: doji-свеча, пропускаем")
         
-        # Для LONG (bid): стена снизу, цена должна уйти вверх
         else:
             if bar["close"] <= self.price:
                 if self.red_candles_below_wall > 0:
@@ -180,7 +168,6 @@ class GBZone:
                 return False
             
             if bar["close"] > bar["open"]:
-                # Зелёная свеча — считаем
                 if self.last_low_below_wall == 0.0 or bar["high"] > self.last_low_below_wall:
                     self.red_candles_below_wall += 1
                     self.last_low_below_wall = bar["high"]
@@ -195,12 +182,10 @@ class GBZone:
                     self.red_candles_below_wall = 0
                     self.last_low_below_wall = 0.0
             elif bar["close"] < bar["open"]:
-                # Красная свеча — сброс
                 logger.info(f"❌ [{self.symbol}] Zone {self.id}: красная свеча, сброс счётчика")
                 self.red_candles_below_wall = 0
                 self.last_low_below_wall = 0.0
             else:
-                # Doji (close == open) — нейтральная, не сбрасываем
                 logger.info(f"⏸️ [{self.symbol}] Zone {self.id}: doji-свеча, пропускаем")
         
         return False 
@@ -245,8 +230,11 @@ class GBZone:
         if touch_time is None or self.departure_confirmed_at is None:
             return None
         
-        # ✅ ИСПРАВЛЕНО: departure_confirmed_at позже touch_time
+        # ✅ ЗАЩИТА: departure_confirmed_at должен быть позже touch_time
         seconds = (self.departure_confirmed_at - touch_time).total_seconds()
+        if seconds < 0:
+            logger.warning(f"⚠️ [{self.symbol}] Zone {self.id}: отрицательное время отскока {seconds:.0f}с, touch={touch_time}, departure={self.departure_confirmed_at}")
+            return None
         return int(seconds / 300)
 
     def calculate_bounce_to_return_ratio(self) -> Optional[float]:
@@ -254,39 +242,72 @@ class GBZone:
         Отношение скорости отскока к скорости возврата.
         ratio > 1.0 = хороший setup (отскок сильнее возврата)
         ratio < 1.0 = плохой setup (возврат сильнее отскока)
+        ratio = 0.0 = мгновенный возврат → отсечь
         """
-        if self.departure_confirmed_at is None or self.extreme_price is None:
+        # Проверка 1: есть ли данные об отскоке
+        if self.departure_confirmed_at is None:
+            logger.debug(f"🔍 [{self.symbol}] Zone {self.id}: departure_confirmed_at=None → ratio=None")
             return None
         
-        if self.wall_touch_time is None:
+        if self.extreme_price is None:
+            logger.debug(f"🔍 [{self.symbol}] Zone {self.id}: extreme_price=None → ratio=None")
             return None
         
-        # Расстояние отскока
+        # Проверка 2: есть ли время касания стены
+        touch_time = self.wall_touch_time or getattr(self, 'corridor_entry_time', None)
+        if touch_time is None:
+            logger.debug(f"🔍 [{self.symbol}] Zone {self.id}: wall_touch_time=None → ratio=None")
+            return None
+        
+        # Проверка 3: расстояние отскока
         bounce_distance = abs(self.extreme_price - self.price)
         if bounce_distance == 0:
+            logger.debug(f"🔍 [{self.symbol}] Zone {self.id}: bounce_distance=0 → ratio=None")
             return None
         
-        # Время отскока в барах (5 мин)
-        bounce_seconds = (self.departure_confirmed_at - self.wall_touch_time).total_seconds()
+        # Проверка 4: время отскока в барах
+        bounce_seconds = (self.departure_confirmed_at - touch_time).total_seconds()
+        if bounce_seconds <= 0:
+            logger.warning(f"⚠️ [{self.symbol}] Zone {self.id}: bounce_seconds={bounce_seconds:.0f} ≤ 0 → ratio=None")
+            return None
+        
         bounce_bars = bounce_seconds / 300.0
         if bounce_bars == 0:
+            logger.debug(f"🔍 [{self.symbol}] Zone {self.id}: bounce_bars=0 → ratio=None")
             return None
         
-        # Время возврата в барах
+        # Проверка 5: время возврата в барах
         return_bars = self.calculate_return_bars()
         if return_bars is None:
+            logger.debug(f"🔍 [{self.symbol}] Zone {self.id}: return_bars=None → ratio=None")
             return None
-        if return_bars == 0:
-            return 0.0  # мгновенный возврат → ratio=0 → фильтр отсечёт
         
-        # Скорости в ATR/бар
+        # ✅ МГНОВЕННЫЙ ВОЗВРАТ: ratio=0 → фильтр отсечёт
+        if return_bars == 0:
+            logger.info(f"🎯 [{self.symbol}] Zone {self.id}: return_bars=0 → ratio=0.0 (мгновенный возврат)")
+            return 0.0
+        
+        # Проверка 6: отрицательные бары
+        if return_bars < 0:
+            logger.warning(f"⚠️ [{self.symbol}] Zone {self.id}: return_bars={return_bars} < 0 → ratio=None")
+            return None
+        
+        # Расчёт скоростей
         bounce_velocity = bounce_distance / bounce_bars / self.atr_at_creation
         return_velocity = bounce_distance / return_bars / self.atr_at_creation
         
         if return_velocity == 0:
+            logger.debug(f"🔍 [{self.symbol}] Zone {self.id}: return_velocity=0 → ratio=None")
             return None
         
-        return bounce_velocity / return_velocity
+        ratio = bounce_velocity / return_velocity
+        
+        logger.info(f"📊 [{self.symbol}] Zone {self.id}: bounce_to_return_ratio={ratio:.2f} "
+                   f"(bounce_dist={bounce_distance:.4f}, bounce_bars={bounce_bars:.1f}, "
+                   f"return_bars={return_bars}, bounce_vel={bounce_velocity:.2f} ATR/бар, "
+                   f"return_vel={return_velocity:.2f} ATR/бар)")
+        
+        return ratio
     
     def update_cumulative_delta(self, signed_delta: float):
         self.cumulative_delta += signed_delta
@@ -321,16 +342,6 @@ class GBZone:
     def find_cluster_boundary(self, tick_size: float, cfg: Optional[dict] = None,
                               start_price: Optional[float] = None,
                               scan_side: Optional[str] = None) -> Optional[float]:
-        """
-        Ищет зону плотности в стакане (скопление крупных лимиток).
-        Возвращает дальний край зоны — правильная граница для SL.
-        
-        Логика:
-        1. Окно сканирования = 0.1% от цены (мин 5 тиков, макс 20 тиков)
-        2. Скользящим окном ищем окно с максимальным суммарным объёмом
-        3. Порог: объём > медиана × 2.5 И объём > min_cluster_volume_usd
-        4. Возвращаем дальний край окна (за кластером)
-        """
         logger.info(f"🔎 [{self.symbol}] find_cluster_boundary вызван: side={self.side}, snapshot={'есть' if self.orderbook_snapshot else 'НЕТ'}, start={start_price}, scan={scan_side}")
         
         if not self.orderbook_snapshot:
@@ -340,14 +351,12 @@ class GBZone:
         if cfg is None:
             cfg = {}
         
-        # ✅ НОВЫЕ ПАРАМЕТРЫ для поиска плотности
-        window_width_pct = cfg.get("window_width_pct", 0.001)  # 0.1% от цены
+        window_width_pct = cfg.get("window_width_pct", 0.001)
         min_window_ticks = cfg.get("min_window_ticks", 5)
         max_window_ticks = cfg.get("max_window_ticks", 20)
-        volume_threshold_mult = cfg.get("volume_threshold_mult", 2.5)  # медиана × 2.5
+        volume_threshold_mult = cfg.get("volume_threshold_mult", 2.5)
         min_cluster_volume_usd = cfg.get("min_cluster_volume_usd", 20000)
         
-        # Ограничение дальности сканирования (старые параметры, оставляем для совместимости)
         max_distance_atr_mult = cfg.get("max_distance_atr_mult", 3.0)
         max_distance_pct = cfg.get("max_cluster_distance_pct", 0.02)
         atr = cfg.get("atr")
@@ -367,22 +376,18 @@ class GBZone:
 
         effective_start = start_price if start_price is not None else self.price
         
-        # Находим индекс начала сканирования
         start_idx = 0
         if scan_side == "ask" or (scan_side is None and self.side == "ask"):
-            # Для SHORT: ищем ABOVE зоны (ask-уровни выше цены)
             for i, (p, v) in enumerate(parsed_levels):
                 if p >= effective_start:
                     start_idx = i
                     break
         else:
-            # Для LONG: ищем BELOW зоны (bid-уровни ниже цены)
             for i, (p, v) in enumerate(parsed_levels):
                 if p <= effective_start:
                     start_idx = i
                     break
 
-        # Определяем максимальное расстояние сканирования
         if atr and atr > 0:
             max_distance = min(atr * max_distance_atr_mult, effective_start * max_distance_pct)
         else:
@@ -392,7 +397,6 @@ class GBZone:
                     f"(atr×{max_distance_atr_mult}={atr * max_distance_atr_mult if atr else 'N/A'}, "
                     f"pct×{max_distance_pct}={effective_start * max_distance_pct:.4f})")
 
-        # ✅ Вычисляем ширину окна в тиках
         window_width_ticks = max(min_window_ticks, 
                                   min(max_window_ticks, 
                                       int(effective_start * window_width_pct / tick_size)))
@@ -400,7 +404,6 @@ class GBZone:
         
         logger.info(f"📐 [{self.symbol}] window width: {window_width_ticks} ticks ({window_width_price:.4f})")
 
-        # ✅ Скользящее окно: ищем окно с максимальным суммарным объёмом
         best_window = None
         best_volume_usd = 0.0
         all_window_volumes = []
@@ -408,11 +411,9 @@ class GBZone:
         for i in range(start_idx, len(parsed_levels)):
             price, vol = parsed_levels[i]
             
-            # Проверяем, не вышли ли за максимальное расстояние
             if abs(price - effective_start) > max_distance:
                 break
             
-            # Собираем уровни в окно
             window_levels = []
             for j in range(i, len(parsed_levels)):
                 p2, v2 = parsed_levels[j]
@@ -424,11 +425,9 @@ class GBZone:
             if len(window_levels) < min_window_ticks:
                 continue
             
-            # Считаем суммарный объём окна
             window_volume_usd = sum(v * p for p, v in window_levels)
             all_window_volumes.append(window_volume_usd)
             
-            # Проверяем, лучше ли это окно текущего лучшего
             if window_volume_usd > best_volume_usd:
                 best_window = window_levels
                 best_volume_usd = window_volume_usd
@@ -437,7 +436,6 @@ class GBZone:
             logger.info(f"⚠️ [{self.symbol}] find_cluster_boundary: окна не найдены")
             return None
         
-        # ✅ Проверяем порог: медиана × threshold
         if len(all_window_volumes) > 0:
             median_volume = sorted(all_window_volumes)[len(all_window_volumes) // 2]
             threshold_volume = median_volume * volume_threshold_mult
@@ -453,7 +451,6 @@ class GBZone:
                 logger.info(f"⚠️ [{self.symbol}] find_cluster_boundary: объём окна ${best_volume_usd:.0f} < минимума ${min_cluster_volume_usd}")
                 return None
         
-        # ✅ Возвращаем дальний край окна (правильная граница для SL)
         far_edge_price = best_window[-1][0]
         near_edge_price = best_window[0][0]
         width_ticks = len(best_window)
@@ -535,14 +532,8 @@ class GBZone:
     def _calculate_cluster_sl(self, current_entry_price: float, cluster_boundary_price: float,
                             tick_size: float, atr: float, cfg: Optional[dict] = None,
                             cluster_search_cfg: Optional[dict] = None) -> Optional[dict]:
-        """
-        SL по границе кластера ликвидности.
-        Возвращает None, если SL слишком близко к entry или ATR не готов —
-        вызывающий calculate_sl_tp делает fallback на swing.
-        """
         self.last_rejection_reason = None
 
-        # ✅ Guard: без ATR минимальную дистанцию проверить нельзя
         if atr is None or atr <= 0:
             logger.info(f"⚠️ [{self.symbol}] Cluster SL skipped: ATR not ready (atr={atr})")
             return None
@@ -577,14 +568,12 @@ class GBZone:
             tp1 = current_entry_price - sl_distance * tp1_mult
             tp2 = current_entry_price - sl_distance * tp2_mult
 
-        # ✅ Проверка минимальной дистанции SL от entry
         min_sl_distance = min_distance_atr_mult * atr
         if sl_distance < min_sl_distance:
             logger.info(f"⚠️ [{self.symbol}] Cluster SL too close: {sl_distance:.4f} < {min_sl_distance:.4f} "
                         f"({min_distance_atr_mult} ATR), fallback to swing")
             return None
 
-        # Округление SL в сторону увеличения риска
         if lng:
             sl = math.floor(sl / tick_size) * tick_size
         else:
@@ -713,10 +702,10 @@ class GBZone:
             logger.warning(f"⚠️ [{self.symbol}] Swing not found, falling back to legacy SL")
             return self._calculate_sl_tp_legacy(
                 current_entry_price, 0.002,
-                tp1_mult=tp1_mult,          # ✅ из cfg, не из swing_sl_cfg
-                tp2_mult=tp2_mult,          # ✅
-                tick_size=tick_size,        # ✅ из параметра метода
-                atr=atr                     # ✅ из параметра метода
+                tp1_mult=tp1_mult,
+                tp2_mult=tp2_mult,
+                tick_size=tick_size,
+                atr=atr
             )
 
         if lng:
@@ -752,10 +741,6 @@ class GBZone:
     def _calculate_sl_tp_legacy(self, current_entry_price: float, sl_buffer_pct: float,
                                 tp1_mult: float = 1.0, tp2_mult: float = 2.0,
                                 tick_size: float = 0.01, atr: float = 0.0) -> Optional[dict]:
-        """
-        Legacy SL: buffer от зоны, TP от sl_distance (не departure_abs).
-        Используется только если cluster и swing недоступны.
-        """
         if self.high_price is None or self.price is None or self.extreme_price is None:
             return None
 
@@ -780,12 +765,10 @@ class GBZone:
             tp1 = current_entry_price - sl_distance * tp1_mult
             tp2 = current_entry_price - sl_distance * tp2_mult
 
-        # Проверка минимального R:R
         if tp1_mult < 1.0:
             logger.warning(f"⚠️ [{self.symbol}] Legacy SL: tp1_mult={tp1_mult:.2f} < 1.0, invalid")
             return None
 
-        # Округление SL/TP по tick_size
         if lng:
             sl = math.floor(sl / tick_size) * tick_size
             tp1 = math.ceil(tp1 / tick_size) * tick_size
@@ -795,7 +778,6 @@ class GBZone:
             tp1 = math.floor(tp1 / tick_size) * tick_size
             tp2 = math.floor(tp2 / tick_size) * tick_size
 
-        # Логирование (если ATR доступен)
         if atr > 0:
             logger.info(f"🎯 [{self.symbol}] LEGACY SL: sl={sl:.4f}, TP1={tp1:.4f}, TP2={tp2:.4f}, "
                         f"distance={sl_distance:.4f} ({sl_distance/atr:.2f} ATR)")
