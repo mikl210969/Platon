@@ -93,6 +93,10 @@ class GoldenBounceStrategy:
         self.min_bounce_to_return_ratio = float(health.get("min_bounce_to_return_ratio", 1.0))
         self.return_filter_enabled = health.get("return_filter_enabled", True)
         self.tp1_fraction = float(health.get("tp1_fraction", 0.5))
+        
+        # Новые фильтры качества зоны
+        self.min_zone_volume = float(health.get("min_zone_volume", 50.0))
+        self.min_dar_ratio = float(health.get("min_dar_ratio", 3.0))
 
         regime_cfg = self.config.get("trading", {}).get("strategies", {}).get("golden_bounce", {}).get("regime_shift", {})
         self.min_atr_ratio = float(regime_cfg.get("min_atr_ratio", 0.3))
@@ -716,6 +720,17 @@ class GoldenBounceStrategy:
             if current_atr <= 0:
                 current_atr = 0.5
             
+            # === НОВЫЙ ФИЛЬТР 1: Проверка минимального объёма стены ===
+            if zone.peak_volume < self.min_zone_volume:
+                self._log_autopsy("SIGNAL_REJECTED", {
+                    "zone_id": zone.id, 
+                    "reason": "zone_volume_too_low", 
+                    "peak_volume": zone.peak_volume,
+                    "threshold": self.min_zone_volume
+                })
+                logger.info(f"⚠️ [{self.symbol}] ЗОНА ОТКЛОНЕНА: объём стены {zone.peak_volume} < {self.min_zone_volume} (слишком слабая)")
+                return
+
             # Расчёт дельты
             delta_bounce = abs(zone.delta_bounce_snapshot)
             delta_return = abs(zone.cumulative_delta - zone.delta_bounce_snapshot)
@@ -739,18 +754,24 @@ class GoldenBounceStrategy:
                 self._log_autopsy("SIGNAL_REJECTED", {"zone_id": zone.id, "reason": "weak_bounce_normalized", "norm_delta": normalized_bounce})
                 return
 
-            # Фильтр aggressive_return
-            min_dar_ratio = 1.8
-            ratio = delta_bounce / max(delta_return, 1.0)
+            # === ОБНОВЛЁННЫЙ ФИЛЬТР 2: Агрессивный возврат (DAR) ===
+            dar_ratio = delta_bounce / max(delta_return, 1.0)
             
-            if ratio < min_dar_ratio:
-                self._log_autopsy("SIGNAL_REJECTED", {"zone_id": zone.id, "reason": "aggressive_return", "dar_ratio": round(ratio, 2), "delta_return": delta_return})
+            if dar_ratio < self.min_dar_ratio:
+                self._log_autopsy("SIGNAL_REJECTED", {
+                    "zone_id": zone.id, 
+                    "reason": "aggressive_return_dar", 
+                    "dar_ratio": round(dar_ratio, 2), 
+                    "delta_return": delta_return,
+                    "threshold": self.min_dar_ratio
+                })
+                logger.info(f"⚠️ [{self.symbol}] ЗОНА ОТКЛОНЕНА: слабый DAR={dar_ratio:.2f} < {self.min_dar_ratio} (агрессивный возврат пробивает стену)")
                 return
                 
             if delta_return < 10.0:
                 logger.info(f"🎯 [{self.symbol}] Zone {zone.id} ИДЕАЛЬНЫЙ РЕТЕСТ: delta_return={delta_return:.1f}")
                 
-            logger.info(f"✅ [{self.symbol}] Zone {zone.id} ФИЛЬТР ДЕЛЬТЫ ПРОЙДЕН: bounce={delta_bounce:.1f}, return={delta_return:.1f}, DAR={ratio:.2f}")
+            logger.info(f"✅ [{self.symbol}] Zone {zone.id} ФИЛЬТР ДЕЛЬТЫ ПРОЙДЕН: bounce={delta_bounce:.1f}, return={delta_return:.1f}, DAR={dar_ratio:.2f}")
 
             # Установка снапшота стакана
             if self._latest_ob_snapshot:
