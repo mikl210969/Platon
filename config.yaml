@@ -102,7 +102,7 @@ trading:
         max_zone_age_sec: 172800
         max_passports_per_hour: 10
         max_zones_per_hour: 60
-        entry_order_ttl_sec: 60
+        entry_order_ttl_sec: 300  # было 60, стало 300 (5 минут)
         min_departure_atr_mult: 0.8
         wall_broken_atr_mult: 0.1
         min_bounce_to_return_ratio: 0.5
