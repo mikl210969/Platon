@@ -73,6 +73,7 @@ class GoldenBounceStrategy:
         self._last_5min_boundary: int = 0
         
         self.swing_sl_cfg = self.config.get("trading", {}).get("swing_sl", {})
+        self.min_sl_distance_atr_mult = float(self.swing_sl_cfg.get("min_sl_distance_atr_mult", 0.5))
         self.instrument_filters = self.config.get("trading", {}).get("instrument_filters", {})
 
         # ✅ ШАГ 1: Хранилище для последнего снапшота стакана
@@ -915,6 +916,18 @@ class GoldenBounceStrategy:
 
             if sl_dist <= 0:
                 self._log_autopsy("SIGNAL_REJECTED", {"zone_id": zone.id, "reason": "zero_sl_distance"})
+                return
+
+            # === НОВЫЙ ФИЛЬТР: Минимальное расстояние до SL в ATR ===
+            final_sl_dist_atr = sl_dist / current_atr if current_atr > 0 else 0
+            if final_sl_dist_atr < self.min_sl_distance_atr_mult:
+                self._log_autopsy("SIGNAL_REJECTED", {
+                    "zone_id": zone.id, 
+                    "reason": "sl_too_close_to_entry",
+                    "sl_dist_atr": round(final_sl_dist_atr, 3),
+                    "threshold": self.min_sl_distance_atr_mult
+                })
+                logger.info(f"⚠️ [{self.symbol}] ЗОНА ОТКЛОНЕНА: SL слишком близко к входу (ATR={final_sl_dist_atr:.3f} < {self.min_sl_distance_atr_mult})")
                 return
 
             # Проверка TP2 R:R

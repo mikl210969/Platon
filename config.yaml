@@ -35,6 +35,7 @@ trading:
     swing_n: 3
     swing_window: 48
     sl_buffer_atr_mult: 0.5
+    min_sl_distance_atr_mult: 0.5       # <--- ДОБАВИТЬ ЭТУ СТРОКУ (минимум 0.5 ATR до SL)
     tp1_mult: 1.0
     tp2_mult: 2.0
   
