@@ -77,7 +77,11 @@ class GBZone:
     orderbook_snapshot: Optional[Dict[str, Any]] = None
     last_rejection_reason: Optional[str] = None
 
-    awaiting_corridor_exit: bool = False  # 🔴 v3.6: анти-спам после отклонения
+    awaiting_corridor_exit: bool = False  # v3.6: анти-спам после отклонения
+    
+    # v3.7: трейлинг extreme в фазе DEPARTED
+    final_extreme_confirmed: bool = False
+    final_extreme_price: Optional[float] = None
 
     @property
     def trade_side(self) -> str:
@@ -354,7 +358,10 @@ class GBZone:
         self.corridor_entry_time = None
         self.orderbook_snapshot = None
         self.last_rejection_reason = None
-        self.awaiting_corridor_exit = False  # сброс анти-спама
+        self.awaiting_corridor_exit = False
+        # v3.7: сброс трейлинга extreme
+        self.final_extreme_confirmed = False
+        self.final_extreme_price = None
 
     def find_cluster_boundary(self, tick_size: float, cfg: Optional[dict] = None,
                               start_price: Optional[float] = None,
@@ -852,6 +859,8 @@ class GBZone:
             "ttl_seconds": self.ttl_seconds,
             "return_ttl_seconds": self.return_ttl_seconds,
             "awaiting_corridor_exit": self.awaiting_corridor_exit,
+            "final_extreme_confirmed": self.final_extreme_confirmed,
+            "final_extreme_price": self.final_extreme_price,
         }
 
     @classmethod
@@ -916,5 +925,7 @@ class GBZone:
             orderbook_snapshot=data.get("orderbook_snapshot"),
             last_rejection_reason=data.get("last_rejection_reason"),
             awaiting_corridor_exit=data.get("awaiting_corridor_exit", False),
+            final_extreme_confirmed=data.get("final_extreme_confirmed", False),
+            final_extreme_price=data.get("final_extreme_price"),
         )
         return zone

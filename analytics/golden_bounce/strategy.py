@@ -565,7 +565,7 @@ class GoldenBounceStrategy:
                     # ✅ v3.6: анти-спам — если зона ждёт выхода из коридора после отклонения
                     if zone.awaiting_corridor_exit:
                         tick_size_map = {"SOLUSDT": 0.01, "BTCUSDT": 0.1, "ETHUSDT": 0.01,
-                                        "LINKUSDT": 0.001, "BNBUSDT": 0.1, "AVAXUSDT": 0.01, "XRPUSDT": 0.0001}
+                                        "LINKUSDT": 0.001, "BNBUSDT": 0.01, "AVAXUSDT": 0.001, "XRPUSDT": 0.0001}
                         tick_size = tick_size_map.get(self.symbol, 0.01)
                         phase1_width = max(current_atr * 0.5, tick_size * 10)
                         hp = zone.high_price if zone.high_price is not None else zone.price
@@ -582,9 +582,55 @@ class GoldenBounceStrategy:
                             zone.wall_touch_time = None
                             logger.info(f"🔄 [{self.symbol}] Zone {zone.id} вышла из коридора, продолжаем мониторинг")
 
+                    # ✅ v3.7: трейлинг extreme — ищем истинное дно/вершину отката
+                    if not zone.final_extreme_confirmed:
+                        tick_size_map = {"SOLUSDT": 0.01, "BTCUSDT": 0.1, "ETHUSDT": 0.01,
+                                        "LINKUSDT": 0.001, "BNBUSDT": 0.01, "AVAXUSDT": 0.001, "XRPUSDT": 0.0001}
+                        tick_size = tick_size_map.get(self.symbol, 0.01)
+                        
+                        # Порог разворота: в ATR зоны, не в текущем ATR
+                        reversal_threshold = max(0.5 * zone.atr_at_creation, 2 * tick_size)
+                        
+                        # ✅ Проверка: extreme_price должен быть установлен
+                        if zone.extreme_price is None:
+                            continue
+                        
+                        if zone.side == "ask":  # SHORT: цена падает после отскока
+                            if current_price < zone.extreme_price:
+                                # Цена продолжает падать — обновляем extreme
+                                zone.extreme_price = current_price
+                                continue
+                            elif current_price > zone.extreme_price + reversal_threshold:
+                                # Разворот вверх — фиксируем финальный extreme
+                                zone.final_extreme_confirmed = True
+                                zone.final_extreme_price = zone.extreme_price
+                                zone.return_phase = 1
+                                logger.info(f"🎯 [{self.symbol}] Zone {zone.id} FINAL EXTREME (SHORT): {zone.final_extreme_price:.4f} "
+                                           f"(reversal_threshold={reversal_threshold:.4f})")
+                                continue
+                            else:
+                                # Цена в пределах порога — ждём
+                                continue
+                        else:  # LONG: цена растёт после отскока
+                            if current_price > zone.extreme_price:
+                                # Цена продолжает расти — обновляем extreme
+                                zone.extreme_price = current_price
+                                continue
+                            elif current_price < zone.extreme_price - reversal_threshold:
+                                # Разворот вниз — фиксируем финальный extreme
+                                zone.final_extreme_confirmed = True
+                                zone.final_extreme_price = zone.extreme_price
+                                zone.return_phase = 1
+                                logger.info(f"🎯 [{self.symbol}] Zone {zone.id} FINAL EXTREME (LONG): {zone.final_extreme_price:.4f} "
+                                           f"(reversal_threshold={reversal_threshold:.4f})")
+                                continue
+                            else:
+                                # Цена в пределах порога — ждём
+                                continue
+
                     # ✅ Передаем tick_size для расчета адаптивного коридора
                     tick_size_map = {"SOLUSDT": 0.01, "BTCUSDT": 0.1, "ETHUSDT": 0.01,
-                                    "LINKUSDT": 0.001, "BNBUSDT": 0.1, "AVAXUSDT": 0.01, "XRPUSDT": 0.0001}
+                                    "LINKUSDT": 0.001, "BNBUSDT": 0.01, "AVAXUSDT": 0.001, "XRPUSDT": 0.0001}
                     tick_size = tick_size_map.get(self.symbol, 0.01)
 
                     # ✅ FIX: high_price может быть None после загрузки зоны из файла.
@@ -648,7 +694,7 @@ class GoldenBounceStrategy:
                         zone.wall_touch_time = None
                         zone.awaiting_corridor_exit = True  # v3.6: ждём выхода из коридора
                         logger.info(f"🔄 [{self.symbol}] Zone {zone.id} отклонена фильтрами, возвращена в DEPARTED (awaiting_corridor_exit=True)")
-
+                        
         self.active_zones = [z for z in self.active_zones if z.status != ZoneStatus.INVALIDATED]
 
         try:
@@ -861,7 +907,7 @@ class GoldenBounceStrategy:
                 logger.warning(f"⚠️ [{self.symbol}] Нет актуального снапшота стакана для зоны {zone.id}. Кластерный SL будет недоступен.")
 
             # Инициализация tick_size и offset
-            tick_size_map = {"SOLUSDT": 0.01, "BTCUSDT": 0.1, "ETHUSDT": 0.01, "LINKUSDT": 0.001, "BNBUSDT": 0.1, "AVAXUSDT": 0.01, "XRPUSDT": 0.0001}
+            tick_size_map = {"SOLUSDT": 0.01, "BTCUSDT": 0.1, "ETHUSDT": 0.01, "LINKUSDT": 0.001, "BNBUSDT": 0.01, "AVAXUSDT": 0.001, "XRPUSDT": 0.0001}
             tick_size = tick_size_map.get(self.symbol, 0.01)
             
             gb_cfg = self.config.get("trading", {}).get("strategies", {}).get("golden_bounce", {})
@@ -1110,7 +1156,7 @@ class GoldenBounceStrategy:
                 cluster_boundary_price=levels.get("cluster_boundary_price"),
             )
 
-            tick_size_map = {"SOLUSDT": 0.01, "BTCUSDT": 0.1, "ETHUSDT": 0.01, "LINKUSDT": 0.001, "BNBUSDT": 0.1, "AVAXUSDT": 0.01, "XRPUSDT": 0.0001}
+            tick_size_map = {"SOLUSDT": 0.01, "BTCUSDT": 0.1, "ETHUSDT": 0.01, "LINKUSDT": 0.001, "BNBUSDT": 0.01, "AVAXUSDT": 0.001, "XRPUSDT": 0.0001}
             tick_size = tick_size_map.get(self.symbol, 0.01)
             gb_cfg = self.config.get("trading", {}).get("strategies", {}).get("golden_bounce", {})
             risk_cfg = gb_cfg.get("risk_management", {})
