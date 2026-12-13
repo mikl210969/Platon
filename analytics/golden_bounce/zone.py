@@ -3,6 +3,7 @@ GB Zone — торговая зона стратегии Golden Bounce2132.
 Логика: ОТСКАК от стены (не пробой). Версия: Кумулятивная дельта + 48ч TTL.
 v3.4 (Шаг 1-7): снапшот стакана, кластерный SL, встречный кластер, телеметрия autopsy.
 v3.5: bounce_to_return_ratio filter с логированием.
+v3.6: awaiting_corridor_exit (анти-спам), from_dict (восстановление), reset_for_rearm().
 """
 
 import math
@@ -76,6 +77,8 @@ class GBZone:
     orderbook_snapshot: Optional[Dict[str, Any]] = None
     last_rejection_reason: Optional[str] = None
 
+    awaiting_corridor_exit: bool = False  # 🔴 v3.6: анти-спам после отклонения
+
     @property
     def trade_side(self) -> str:
         return "LONG" if self.side == "bid" else "SHORT"
@@ -128,9 +131,9 @@ class GBZone:
     def check_bounce_candles(self, bar: Dict) -> bool:
         if self.status != ZoneStatus.CONFIRMED:
             return False
-        
+
         logger.info(f"🕯️ [{self.symbol}] Zone {self.id} ({self.trade_side}) @ {self.price}: bar close={bar['close']}, open={bar['open']}, low={bar['low']}, high={bar['high']}, red_candles={self.red_candles_below_wall}")
-        
+
         if self.side == "ask":
             if bar["close"] >= self.price:
                 if self.red_candles_below_wall > 0:
@@ -138,13 +141,13 @@ class GBZone:
                 self.red_candles_below_wall = 0
                 self.last_low_below_wall = 0.0
                 return False
-            
+
             if bar["close"] < bar["open"]:
                 if self.last_low_below_wall == 0.0 or bar["low"] < self.last_low_below_wall:
                     self.red_candles_below_wall += 1
                     self.last_low_below_wall = bar["low"]
                     logger.info(f"📊 [{self.symbol}] Zone {self.id}: красная свеча #{self.red_candles_below_wall}, close={bar['close']:.5f}, low={bar['low']:.5f}")
-                    
+
                     if self.red_candles_below_wall >= 2:
                         self.bounce_confirmed_by_candles = True
                         logger.info(f"🎯 [{self.symbol}] Zone {self.id}: отскок подтверждён ({self.red_candles_below_wall} красных свечей)")
@@ -159,7 +162,7 @@ class GBZone:
                 self.last_low_below_wall = 0.0
             else:
                 logger.info(f"⏸️ [{self.symbol}] Zone {self.id}: doji-свеча, пропускаем")
-        
+
         else:
             if bar["close"] <= self.price:
                 if self.red_candles_below_wall > 0:
@@ -167,13 +170,13 @@ class GBZone:
                 self.red_candles_below_wall = 0
                 self.last_low_below_wall = 0.0
                 return False
-            
+
             if bar["close"] > bar["open"]:
                 if self.last_low_below_wall == 0.0 or bar["high"] > self.last_low_below_wall:
                     self.red_candles_below_wall += 1
                     self.last_low_below_wall = bar["high"]
                     logger.info(f"📊 [{self.symbol}] Zone {self.id}: зелёная свеча #{self.red_candles_below_wall}, close={bar['close']:.5f}, high={bar['high']:.5f}")
-                    
+
                     if self.red_candles_below_wall >= 2:
                         self.bounce_confirmed_by_candles = True
                         logger.info(f"🎯 [{self.symbol}] Zone {self.id}: отскок подтверждён ({self.red_candles_below_wall} зелёных свечей)")
@@ -188,14 +191,14 @@ class GBZone:
                 self.last_low_below_wall = 0.0
             else:
                 logger.info(f"⏸️ [{self.symbol}] Zone {self.id}: doji-свеча, пропускаем")
-        
-        return False 
 
-    def check_departure(self, bar: Optional[Dict] = None, 
+        return False
+
+    def check_departure(self, bar: Optional[Dict] = None,
                         min_departure_atr_mult: float = 0.8) -> bool:
         if self.status != ZoneStatus.CONFIRMED:
             return False
-        
+
         if bar is not None:
             if self.check_bounce_candles(bar):
                 self.departure_confirmed_at = datetime.now(timezone.utc)
@@ -204,25 +207,25 @@ class GBZone:
                 logger.info(f"✅ [{self.symbol}] Отскок подтверждён свечами: {self.id} ({self.red_candles_below_wall} свечей)")
                 return True
             return False
-        
+
         required_distance = min_departure_atr_mult * self.atr_at_creation
         max_distance_pct = self.price * 0.04
         actual_required = min(required_distance, max_distance_pct)
-        
+
         if self.extreme_price is None:
             return False
-        
+
         if self.side == "ask":
             current_distance = self.price - self.extreme_price
         else:
             current_distance = self.extreme_price - self.price
-        
+
         if current_distance >= actual_required:
             self.departure_confirmed_at = datetime.now(timezone.utc)
             self.high_price = self.price
             self.delta_bounce_snapshot = self.cumulative_delta
             return True
-        
+
         return False
 
     # 🔴 FIX #1: Баг якоря — считаем возврат от departure_confirmed_at до corridor_entry_time
@@ -233,7 +236,7 @@ class GBZone:
         """
         if self.departure_confirmed_at is None or self.corridor_entry_time is None:
             return None
-        
+
         seconds = (self.corridor_entry_time - self.departure_confirmed_at).total_seconds()
         if seconds < 0:
             logger.warning(f"⚠️ [{self.symbol}] Zone {self.id}: отрицательное время возврата {seconds:.0f}с, "
@@ -251,59 +254,59 @@ class GBZone:
         if self.departure_confirmed_at is None:
             logger.debug(f"🔍 [{self.symbol}] Zone {self.id}: departure_confirmed_at=None → ratio=None")
             return None
-        
+
         if self.extreme_price is None:
             logger.debug(f"🔍 [{self.symbol}] Zone {self.id}: extreme_price=None → ratio=None")
             return None
-        
+
         if self.created_at is None:
             logger.debug(f"🔍 [{self.symbol}] Zone {self.id}: created_at=None → ratio=None")
             return None
-        
+
         bounce_distance = abs(self.extreme_price - self.price)
         if bounce_distance == 0:
             logger.debug(f"🔍 [{self.symbol}] Zone {self.id}: bounce_distance=0 → ratio=None")
             return None
-        
+
         bounce_seconds = (self.departure_confirmed_at - self.created_at).total_seconds()
         if bounce_seconds <= 0:
             logger.warning(f"⚠️ [{self.symbol}] Zone {self.id}: bounce_seconds={bounce_seconds:.0f} ≤ 0 → ratio=None")
             return None
-        
+
         bounce_bars = bounce_seconds / 300.0
         if bounce_bars == 0:
             logger.debug(f"🔍 [{self.symbol}] Zone {self.id}: bounce_bars=0 → ratio=None")
             return None
-        
+
         return_bars = self.calculate_return_bars()
         if return_bars is None:
             logger.debug(f"🔍 [{self.symbol}] Zone {self.id}: return_bars=None → ratio=None")
             return None
-        
+
         if return_bars == 0:
             logger.info(f"🎯 [{self.symbol}] Zone {self.id}: return_bars=0 → ratio=0.0 (мгновенный возврат)")
             return 0.0
-        
+
         if return_bars < 0:
             logger.warning(f"⚠️ [{self.symbol}] Zone {self.id}: return_bars={return_bars} < 0 → ratio=None")
             return None
-        
+
         bounce_velocity = bounce_distance / bounce_bars / self.atr_at_creation
         return_velocity = bounce_distance / return_bars / self.atr_at_creation
-        
+
         if return_velocity == 0:
             logger.debug(f"🔍 [{self.symbol}] Zone {self.id}: return_velocity=0 → ratio=None")
             return None
-        
+
         ratio = bounce_velocity / return_velocity
-        
+
         logger.info(f"📊 [{self.symbol}] Zone {self.id}: bounce_to_return_ratio={ratio:.2f} "
                    f"(bounce_dist={bounce_distance:.4f}, bounce_bars={bounce_bars:.1f}, "
                    f"return_bars={return_bars}, bounce_vel={bounce_velocity:.2f} ATR/бар, "
                    f"return_vel={return_velocity:.2f} ATR/бар)")
-        
+
         return ratio
-        
+
     def update_cumulative_delta(self, signed_delta: float):
         self.cumulative_delta += signed_delta
 
@@ -334,24 +337,43 @@ class GBZone:
     def set_orderbook_snapshot(self, snapshot: Dict[str, Any]):
         self.orderbook_snapshot = snapshot
 
+    # 🔴 v3.6: метод для ре-арма — сбрасывает зону в начальное состояние
+    def reset_for_rearm(self):
+        """Возвращает зону в CONFIRMED после закрытия паспорта."""
+        self.status = ZoneStatus.CONFIRMED
+        self.return_phase = 1
+        self.red_candles_below_wall = 0
+        self.last_low_below_wall = 0.0
+        self.bounce_confirmed_by_candles = False
+        self.departure_confirmed_at = None
+        self.extreme_price = None
+        self.high_price = None
+        self.delta_pullback = 0.0
+        self.delta_bounce_snapshot = self.cumulative_delta
+        self.wall_touch_time = None
+        self.corridor_entry_time = None
+        self.orderbook_snapshot = None
+        self.last_rejection_reason = None
+        self.awaiting_corridor_exit = False  # сброс анти-спама
+
     def find_cluster_boundary(self, tick_size: float, cfg: Optional[dict] = None,
                               start_price: Optional[float] = None,
                               scan_side: Optional[str] = None) -> Optional[float]:
         logger.info(f"🔎 [{self.symbol}] find_cluster_boundary вызван: side={self.side}, snapshot={'есть' if self.orderbook_snapshot else 'НЕТ'}, start={start_price}, scan={scan_side}")
-        
+
         if not self.orderbook_snapshot:
             logger.info(f"⚠️ [{self.symbol}] find_cluster_boundary прерван: snapshot пустой")
             return None
 
         if cfg is None:
             cfg = {}
-        
+
         window_width_pct = cfg.get("window_width_pct", 0.001)
         min_window_ticks = cfg.get("min_window_ticks", 5)
         max_window_ticks = cfg.get("max_window_ticks", 20)
         volume_threshold_mult = cfg.get("volume_threshold_mult", 2.5)
         min_cluster_volume_usd = cfg.get("min_cluster_volume_usd", 20000)
-        
+
         max_distance_atr_mult = cfg.get("max_distance_atr_mult", 3.0)
         max_distance_pct = cfg.get("max_cluster_distance_pct", 0.02)
         atr = cfg.get("atr")
@@ -360,9 +382,9 @@ class GBZone:
         side_key_raw = scan_side if scan_side else self.side
         side_key = 'a' if side_key_raw == 'ask' else 'b'
         levels = data.get(side_key, [])
-        
+
         logger.info(f"🔍 [{self.symbol}] find_cluster_boundary: ищем в ключе '{side_key}', найдено уровней: {len(levels)}")
-        
+
         if not levels:
             logger.info(f"⚠️ [{self.symbol}] find_cluster_boundary прерван: уровней нет в ключе '{side_key}'. Доступные ключи: {list(data.keys())}")
             return None
@@ -370,7 +392,7 @@ class GBZone:
         parsed_levels = [(float(p), float(v)) for p, v in levels]
 
         effective_start = start_price if start_price is not None else self.price
-        
+
         start_idx = 0
         if scan_side == "ask" or (scan_side is None and self.side == "ask"):
             for i, (p, v) in enumerate(parsed_levels):
@@ -387,28 +409,28 @@ class GBZone:
             max_distance = min(atr * max_distance_atr_mult, effective_start * max_distance_pct)
         else:
             max_distance = effective_start * max_distance_pct
-        
+
         logger.info(f"📏 [{self.symbol}] scan window: {max_distance:.4f} "
                     f"(atr×{max_distance_atr_mult}={atr * max_distance_atr_mult if atr else 'N/A'}, "
                     f"pct×{max_distance_pct}={effective_start * max_distance_pct:.4f})")
 
-        window_width_ticks = max(min_window_ticks, 
-                                  min(max_window_ticks, 
+        window_width_ticks = max(min_window_ticks,
+                                  min(max_window_ticks,
                                       int(effective_start * window_width_pct / tick_size)))
         window_width_price = window_width_ticks * tick_size
-        
+
         logger.info(f"📐 [{self.symbol}] window width: {window_width_ticks} ticks ({window_width_price:.4f})")
 
         best_window = None
         best_volume_usd = 0.0
         all_window_volumes = []
-        
+
         for i in range(start_idx, len(parsed_levels)):
             price, vol = parsed_levels[i]
-            
+
             if abs(price - effective_start) > max_distance:
                 break
-            
+
             window_levels = []
             for j in range(i, len(parsed_levels)):
                 p2, v2 = parsed_levels[j]
@@ -416,44 +438,44 @@ class GBZone:
                     window_levels.append((p2, v2))
                 else:
                     break
-            
+
             if len(window_levels) < min_window_ticks:
                 continue
-            
+
             window_volume_usd = sum(v * p for p, v in window_levels)
             all_window_volumes.append(window_volume_usd)
-            
+
             if window_volume_usd > best_volume_usd:
                 best_window = window_levels
                 best_volume_usd = window_volume_usd
-        
+
         if not best_window:
             logger.info(f"⚠️ [{self.symbol}] find_cluster_boundary: окна не найдены")
             return None
-        
+
         if len(all_window_volumes) > 0:
             median_volume = sorted(all_window_volumes)[len(all_window_volumes) // 2]
             threshold_volume = median_volume * volume_threshold_mult
-            
+
             logger.info(f"📊 [{self.symbol}] best window: vol=${best_volume_usd:.0f}, "
                        f"median=${median_volume:.0f}, threshold=${threshold_volume:.0f}")
-            
+
             if best_volume_usd < threshold_volume:
                 logger.info(f"⚠️ [{self.symbol}] find_cluster_boundary: объём окна ${best_volume_usd:.0f} < порога ${threshold_volume:.0f}")
                 return None
-            
+
             if best_volume_usd < min_cluster_volume_usd:
                 logger.info(f"⚠️ [{self.symbol}] find_cluster_boundary: объём окна ${best_volume_usd:.0f} < минимума ${min_cluster_volume_usd}")
                 return None
-        
+
         far_edge_price = best_window[-1][0]
         near_edge_price = best_window[0][0]
         width_ticks = len(best_window)
-        
+
         logger.info(f"🔍 [{self.symbol}] Cluster boundary at {far_edge_price:.4f}, "
                    f"vol=${best_volume_usd:.0f}, width={width_ticks} ticks, "
                    f"near={near_edge_price:.4f}, far={far_edge_price:.4f}")
-        
+
         return far_edge_price
 
     def _check_opposite_cluster(self, entry_price: float, tp1: float, tp2: float,
@@ -791,15 +813,32 @@ class GBZone:
         }
 
     def to_dict(self) -> dict:
+        """Полная сериализация зоны для сохранения в файл."""
         return {
-            "id": self.id, "symbol": self.symbol, "price": self.price, "side": self.side,
-            "trade_side": self.trade_side, "status": self.status.value, "peak_volume": self.peak_volume,
-            "score_multiplier": self.score_multiplier, "atr_at_creation": self.atr_at_creation,
-            "departure_threshold": self.departure_threshold, "extreme_price": self.extreme_price,
-            "high_price": self.high_price, "delta_pullback": round(self.delta_pullback, 2),
-            "delta_recent": round(self.delta_recent, 2), "cumulative_delta": round(self.cumulative_delta, 2),
-            "absorption_score": round(self.absorption_score, 2), "fill_refills": self.fill_refills,
-            "pull_cycles": self.pull_cycles, "wall_status": self.wall_status,
+            "id": self.id,
+            "symbol": self.symbol,
+            "price": self.price,
+            "side": self.side,
+            "trade_side": self.trade_side,
+            "status": self.status.value,
+            "peak_volume": self.peak_volume,
+            "score_multiplier": self.score_multiplier,
+            "atr_at_creation": self.atr_at_creation,
+            "departure_threshold": self.departure_threshold,
+            "extreme_price": self.extreme_price,
+            "high_price": self.high_price,
+            "departure_confirmed_at": self.departure_confirmed_at.isoformat() if self.departure_confirmed_at else None,
+            "delta_pullback": round(self.delta_pullback, 2),
+            "delta_recent": round(self.delta_recent, 2),
+            "delta_z_score": round(self.delta_z_score, 2),
+            "delta_short": round(self.delta_short, 2),
+            "cumulative_delta": round(self.cumulative_delta, 2),
+            "delta_bounce_snapshot": round(self.delta_bounce_snapshot, 2),
+            "absorption_score": round(self.absorption_score, 2),
+            "fill_refills": self.fill_refills,
+            "pull_cycles": self.pull_cycles,
+            "wall_status": self.wall_status,
+            "invalidation_reason": self.invalidation_reason,
             "created_at": self.created_at.isoformat(),
             "return_bars": self.calculate_return_bars(),
             "return_delta": round(self.calculate_return_delta(), 2),
@@ -809,5 +848,73 @@ class GBZone:
             "corridor_entry_time": self.corridor_entry_time.isoformat() if self.corridor_entry_time else None,
             "wall_touch_time": self.wall_touch_time.isoformat() if self.wall_touch_time else None,
             "return_phase": self.return_phase,
-            "trade_count": self.trade_count,  # 🔴 FIX #2: обязательно — иначе ре-арм ломается после рестарта
+            "trade_count": self.trade_count,
+            "ttl_seconds": self.ttl_seconds,
+            "return_ttl_seconds": self.return_ttl_seconds,
+            "awaiting_corridor_exit": self.awaiting_corridor_exit,
         }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "GBZone":
+        """Восстановление зоны из словаря (после рестарта платформы)."""
+        # Парсинг datetime
+        def parse_dt(val):
+            if val is None:
+                return None
+            if isinstance(val, datetime):
+                return val
+            try:
+                return datetime.fromisoformat(val)
+            except (ValueError, TypeError):
+                return None
+
+        # Парсинг ZoneStatus
+        status_val = data.get("status", "CONFIRMED")
+        try:
+            status = ZoneStatus(status_val)
+        except ValueError:
+            status = ZoneStatus.CONFIRMED
+
+        zone = cls(
+            symbol=data["symbol"],
+            price=data["price"],
+            side=data["side"],
+            created_at=parse_dt(data.get("created_at")) or datetime.now(timezone.utc),
+            atr_at_creation=data.get("atr_at_creation", 0.0),
+            id=data.get("id", f"GB_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M')}_{uuid.uuid4().hex[:6]}"),
+            status=status,
+            peak_volume=data.get("peak_volume", 0.0),
+            score_multiplier=data.get("score_multiplier", 1.0),
+            fill_refills=data.get("fill_refills", 0),
+            pull_cycles=data.get("pull_cycles", 0),
+            wall_status=data.get("wall_status", "CONFIRMED"),
+            invalidation_reason=data.get("invalidation_reason"),
+            departure_threshold=data.get("departure_threshold", 0.0),
+            extreme_price=data.get("extreme_price"),
+            high_price=data.get("high_price"),
+            departure_confirmed_at=parse_dt(data.get("departure_confirmed_at")),
+            delta_recent=data.get("delta_recent", 0.0),
+            delta_pullback=data.get("delta_pullback", 0.0),
+            delta_z_score=data.get("delta_z_score", 0.0),
+            delta_short=data.get("delta_short", 0.0),
+            absorption_score=data.get("absorption_score", 0.0),
+            cumulative_delta=data.get("cumulative_delta", 0.0),
+            delta_bounce_snapshot=data.get("delta_bounce_snapshot", 0.0),
+            wall_touch_time=parse_dt(data.get("wall_touch_time")),
+            corridor_entry_time=parse_dt(data.get("corridor_entry_time")),
+            return_phase=data.get("return_phase", 1),
+            trade_count=data.get("trade_count", 0),
+            red_candles_below_wall=data.get("red_candles_below_wall", 0),
+            last_low_below_wall=data.get("last_low_below_wall", 0.0),
+            bounce_confirmed_by_candles=data.get("bounce_confirmed_by_candles", False),
+            ttl_seconds=data.get("ttl_seconds", 172800.0),
+            return_ttl_seconds=data.get("return_ttl_seconds", 3600.0),
+            return_window_pct=data.get("return_window_pct", 0.005),
+            bounce_start_time=parse_dt(data.get("bounce_start_time")),
+            bounce_confirmed=data.get("bounce_confirmed", False),
+            bar_history=data.get("bar_history", []),
+            orderbook_snapshot=data.get("orderbook_snapshot"),
+            last_rejection_reason=data.get("last_rejection_reason"),
+            awaiting_corridor_exit=data.get("awaiting_corridor_exit", False),
+        )
+        return zone

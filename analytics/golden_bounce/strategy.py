@@ -264,20 +264,7 @@ class GoldenBounceStrategy:
 
     def _rearm_zone(self, zone: GBZone, reason: str):
         """Возвращает зону в CONFIRMED после закрытия паспорта — уровень можно тестировать повторно."""
-        zone.status = ZoneStatus.CONFIRMED
-        zone.return_phase = 1                      # ⚠️ сброс фазы (дочка упустила) — иначе второй тест пропустит DAR-гейт
-        zone.red_candles_below_wall = 0
-        zone.last_low_below_wall = 0.0
-        zone.bounce_confirmed_by_candles = False
-        zone.departure_confirmed_at = None
-        zone.extreme_price = None
-        zone.high_price = None
-        zone.delta_pullback = 0.0
-        zone.delta_bounce_snapshot = zone.cumulative_delta
-        zone.wall_touch_time = None
-        zone.corridor_entry_time = None
-        zone.orderbook_snapshot = None
-        zone.last_rejection_reason = None
+        zone.reset_for_rearm()  # вся логика сброса полей теперь в zone.py
         logger.info(f"🔁 [{self.symbol}] REARMED: {zone.id} ({zone.trade_side}) @ {zone.price} | "
                     f"trades={zone.trade_count}/{self.max_trades_per_zone} | {reason}")
         self._log_autopsy("ZONE_REARMED", {"zone_id": zone.id, "trades": zone.trade_count, "reason": reason})
@@ -575,6 +562,26 @@ class GoldenBounceStrategy:
                 if zone.is_return_expired(now):
                     await self._invalidate_zone(zone, "RETURN_TIMEOUT")
                 else:
+                    # ✅ v3.6: анти-спам — если зона ждёт выхода из коридора после отклонения
+                    if zone.awaiting_corridor_exit:
+                        tick_size_map = {"SOLUSDT": 0.01, "BTCUSDT": 0.1, "ETHUSDT": 0.01,
+                                        "LINKUSDT": 0.001, "BNBUSDT": 0.1, "AVAXUSDT": 0.01, "XRPUSDT": 0.0001}
+                        tick_size = tick_size_map.get(self.symbol, 0.01)
+                        phase1_width = max(current_atr * 0.5, tick_size * 10)
+                        hp = zone.high_price if zone.high_price is not None else zone.price
+                        in_phase1 = (hp - phase1_width) <= current_price <= (hp + phase1_width)
+
+                        if in_phase1:
+                            # Цена всё ещё в коридоре — ждём выхода, не спамим
+                            continue
+                        else:
+                            # Цена вышла из коридора — сбрасываем флаг и продолжаем
+                            zone.awaiting_corridor_exit = False
+                            zone.return_phase = 1
+                            zone.corridor_entry_time = None
+                            zone.wall_touch_time = None
+                            logger.info(f"🔄 [{self.symbol}] Zone {zone.id} вышла из коридора, продолжаем мониторинг")
+
                     # ✅ Передаем tick_size для расчета адаптивного коридора
                     tick_size_map = {"SOLUSDT": 0.01, "BTCUSDT": 0.1, "ETHUSDT": 0.01,
                                     "LINKUSDT": 0.001, "BNBUSDT": 0.1, "AVAXUSDT": 0.01, "XRPUSDT": 0.0001}
@@ -639,7 +646,8 @@ class GoldenBounceStrategy:
                         zone.status = ZoneStatus.DEPARTED
                         zone.corridor_entry_time = None
                         zone.wall_touch_time = None
-                        logger.info(f"🔄 [{self.symbol}] Zone {zone.id} отклонена фильтрами, возвращена в DEPARTED")
+                        zone.awaiting_corridor_exit = True  # v3.6: ждём выхода из коридора
+                        logger.info(f"🔄 [{self.symbol}] Zone {zone.id} отклонена фильтрами, возвращена в DEPARTED (awaiting_corridor_exit=True)")
 
         self.active_zones = [z for z in self.active_zones if z.status != ZoneStatus.INVALIDATED]
 
