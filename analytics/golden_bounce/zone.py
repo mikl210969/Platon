@@ -57,6 +57,7 @@ class GBZone:
     wall_touch_time: Optional[datetime] = None
     corridor_entry_time: Optional[datetime] = None
     return_phase: int = 1
+    trade_count: int = 0  # сколько сигналов уже дал этот уровень (для ре-арма)
 
     red_candles_below_wall: int = 0
     last_low_below_wall: float = 0.0
@@ -224,20 +225,21 @@ class GBZone:
         
         return False
 
+    # 🔴 FIX #1: Баг якоря — считаем возврат от departure_confirmed_at до corridor_entry_time
     def calculate_return_bars(self) -> Optional[int]:
         """
-        Сколько 5-минутных свечей прошло от касания стены до отскока.
-        Использует created_at как время касания (wall_touch_time багует — ставится при RETURNING).
+        Сколько 5-минутных свечей прошло от подтверждения ухода (DEPARTED) до касания стены.
+        Раньше считалось от created_at — это был баг якоря (давал 9 баров при реальном возврате за 20 сек).
         """
-        if self.created_at is None or self.departure_confirmed_at is None:
+        if self.departure_confirmed_at is None or self.corridor_entry_time is None:
             return None
         
-        seconds = (self.departure_confirmed_at - self.created_at).total_seconds()
+        seconds = (self.corridor_entry_time - self.departure_confirmed_at).total_seconds()
         if seconds < 0:
-            logger.warning(f"⚠️ [{self.symbol}] Zone {self.id}: отрицательное время отскока {seconds:.0f}с, "
-                          f"created={self.created_at}, departure={self.departure_confirmed_at}")
+            logger.warning(f"⚠️ [{self.symbol}] Zone {self.id}: отрицательное время возврата {seconds:.0f}с, "
+                          f"departure={self.departure_confirmed_at}, corridor={self.corridor_entry_time}")
             return None
-        return int(seconds / 300)
+        return max(1, int(seconds / 300))  # минимум 1 бар
 
     def calculate_bounce_to_return_ratio(self) -> Optional[float]:
         """
@@ -246,7 +248,6 @@ class GBZone:
         ratio < 1.0 = плохой setup (возврат сильнее отскока)
         ratio = 0.0 = мгновенный возврат → отсечь
         """
-        # Проверка 1: есть ли данные об отскоке
         if self.departure_confirmed_at is None:
             logger.debug(f"🔍 [{self.symbol}] Zone {self.id}: departure_confirmed_at=None → ratio=None")
             return None
@@ -255,19 +256,15 @@ class GBZone:
             logger.debug(f"🔍 [{self.symbol}] Zone {self.id}: extreme_price=None → ratio=None")
             return None
         
-        # ✅ ИСПРАВЛЕНО: используем created_at вместо wall_touch_time
-        # wall_touch_time багует — устанавливается при RETURNING, а не при касании
         if self.created_at is None:
             logger.debug(f"🔍 [{self.symbol}] Zone {self.id}: created_at=None → ratio=None")
             return None
         
-        # Проверка 3: расстояние отскока
         bounce_distance = abs(self.extreme_price - self.price)
         if bounce_distance == 0:
             logger.debug(f"🔍 [{self.symbol}] Zone {self.id}: bounce_distance=0 → ratio=None")
             return None
         
-        # Проверка 4: время отскока в барах (от касания до отскока)
         bounce_seconds = (self.departure_confirmed_at - self.created_at).total_seconds()
         if bounce_seconds <= 0:
             logger.warning(f"⚠️ [{self.symbol}] Zone {self.id}: bounce_seconds={bounce_seconds:.0f} ≤ 0 → ratio=None")
@@ -278,23 +275,19 @@ class GBZone:
             logger.debug(f"🔍 [{self.symbol}] Zone {self.id}: bounce_bars=0 → ratio=None")
             return None
         
-        # Проверка 5: время возврата в барах
         return_bars = self.calculate_return_bars()
         if return_bars is None:
             logger.debug(f"🔍 [{self.symbol}] Zone {self.id}: return_bars=None → ratio=None")
             return None
         
-        # ✅ МГНОВЕННЫЙ ВОЗВРАТ: ratio=0 → фильтр отсечёт
         if return_bars == 0:
             logger.info(f"🎯 [{self.symbol}] Zone {self.id}: return_bars=0 → ratio=0.0 (мгновенный возврат)")
             return 0.0
         
-        # Проверка 6: отрицательные бары
         if return_bars < 0:
             logger.warning(f"⚠️ [{self.symbol}] Zone {self.id}: return_bars={return_bars} < 0 → ratio=None")
             return None
         
-        # Расчёт скоростей
         bounce_velocity = bounce_distance / bounce_bars / self.atr_at_creation
         return_velocity = bounce_distance / return_bars / self.atr_at_creation
         
@@ -816,4 +809,5 @@ class GBZone:
             "corridor_entry_time": self.corridor_entry_time.isoformat() if self.corridor_entry_time else None,
             "wall_touch_time": self.wall_touch_time.isoformat() if self.wall_touch_time else None,
             "return_phase": self.return_phase,
+            "trade_count": self.trade_count,  # 🔴 FIX #2: обязательно — иначе ре-арм ломается после рестарта
         }

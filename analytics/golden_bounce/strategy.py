@@ -84,8 +84,12 @@ class GoldenBounceStrategy:
         self.dead_market_hysteresis_sec = float(health.get("dead_market_hysteresis_sec", 600))
         self.zone_dedup_atr_mult = float(health.get("zone_dedup_atr_mult", 1.5))
         self.zone_dedup_min_pct = float(health.get("zone_dedup_min_pct", 0.001))
+
         self.signal_cooldown_sec = float(health.get("signal_cooldown_sec", 300))
         self.max_active_per_symbol = int(health.get("max_active_per_symbol", 1))
+        self.rearm_enabled = bool(health.get("rearm_enabled", True))
+        self.max_trades_per_zone = int(health.get("max_trades_per_zone", 2))
+
         self.max_passports_per_hour = int(health.get("max_passports_per_hour", 10))
         self.max_zones_per_hour = int(health.get("max_zones_per_hour", 60))
         self.entry_order_ttl_sec = float(health.get("entry_order_ttl_sec", 600))
@@ -257,6 +261,26 @@ class GoldenBounceStrategy:
         state = await self.om.cancel_entry_order(pending, "SELF_ZONE_INVALIDATION")
         if state == "FILLED": logger.info(f"✅ [{self.symbol}] Гонка cancel-vs-fill: вход по зоне {zone.id} исполнился")
         elif state == "PENDING": logger.warning(f"⚠️ [{self.symbol}] Отмена входа по зоне {zone.id} не подтверждена")
+
+    def _rearm_zone(self, zone: GBZone, reason: str):
+        """Возвращает зону в CONFIRMED после закрытия паспорта — уровень можно тестировать повторно."""
+        zone.status = ZoneStatus.CONFIRMED
+        zone.return_phase = 1                      # ⚠️ сброс фазы (дочка упустила) — иначе второй тест пропустит DAR-гейт
+        zone.red_candles_below_wall = 0
+        zone.last_low_below_wall = 0.0
+        zone.bounce_confirmed_by_candles = False
+        zone.departure_confirmed_at = None
+        zone.extreme_price = None
+        zone.high_price = None
+        zone.delta_pullback = 0.0
+        zone.delta_bounce_snapshot = zone.cumulative_delta
+        zone.wall_touch_time = None
+        zone.corridor_entry_time = None
+        zone.orderbook_snapshot = None
+        zone.last_rejection_reason = None
+        logger.info(f"🔁 [{self.symbol}] REARMED: {zone.id} ({zone.trade_side}) @ {zone.price} | "
+                    f"trades={zone.trade_count}/{self.max_trades_per_zone} | {reason}")
+        self._log_autopsy("ZONE_REARMED", {"zone_id": zone.id, "trades": zone.trade_count, "reason": reason})
 
     def _log_autopsy(self, event: str, data: Dict[str, Any]):
         try:
@@ -609,14 +633,53 @@ class GoldenBounceStrategy:
                                 f"return_bars={return_bars} | CumDelta: {zone.cumulative_delta:.2f}")
                     await self._evaluate_signal(zone, current_price)
                     zone.status = ZoneStatus.SIGNAL_READY
+                    zone.trade_count += 1  # ✅ уровень использован ещё раз
 
         self.active_zones = [z for z in self.active_zones if z.status != ZoneStatus.INVALIDATED]
 
         try:
             from execution.passport_manager import is_terminal
-            for zid in [k for k, p in self._pending_entries.items() if is_terminal(getattr(p, "status", "CLOSED"))]:
-                del self._pending_entries[zid]
-        except Exception: pass
+            terminal_ids = [k for k, p in self._pending_entries.items()
+                            if is_terminal(getattr(p, "status", "CLOSED"))]
+            for zid in terminal_ids:
+                passport = self._pending_entries.pop(zid)
+                zone = next((z for z in self.active_zones if z.id == zid), None)
+                if zone is None:
+                    continue
+                
+                passport_status = getattr(passport, "status", "CLOSED")
+                
+                # Если ордер не исполнился — просто сбрасываем зону, не тратим попытку
+                if passport_status == "ORDER_CANCELLED":
+                    zone.status = ZoneStatus.CONFIRMED
+                    zone.return_phase = 1
+                    zone.red_candles_below_wall = 0
+                    zone.last_low_below_wall = 0.0
+                    zone.bounce_confirmed_by_candles = False
+                    zone.departure_confirmed_at = None
+                    zone.extreme_price = None
+                    zone.high_price = None
+                    zone.delta_pullback = 0.0
+                    zone.delta_bounce_snapshot = zone.cumulative_delta
+                    zone.wall_touch_time = None
+                    zone.corridor_entry_time = None
+                    zone.orderbook_snapshot = None
+                    zone.last_rejection_reason = None
+                    zone.trade_count = max(0, zone.trade_count - 1)  # откатываем счётчик
+                    logger.info(f"🔄 [{self.symbol}] RESET (cancel): {zone.id} @ {zone.price} | trades={zone.trade_count}")
+                    self._log_autopsy("ZONE_RESET_CANCEL", {"zone_id": zone.id, "trades": zone.trade_count})
+                    continue
+                
+                # Если сделка была (CLOSED/SL/TP/BE) — полноценный ре-арм
+                if self.rearm_enabled and zone.trade_count < self.max_trades_per_zone:
+                    self._rearm_zone(zone, f"passport {getattr(passport, 'passport_id', '?')} closed ({passport_status})")
+                else:
+                    zone.status = ZoneStatus.INVALIDATED
+                    zone.invalidation_reason = "MAX_TRADES_REACHED" if zone.trade_count >= self.max_trades_per_zone else "REARM_DISABLED"
+                    logger.info(f"⏹ [{self.symbol}] Zone {zone.id} закрыта навсегда: trades={zone.trade_count}, reason={zone.invalidation_reason}")
+                    self._log_autopsy("ZONE_CLOSED_FOREVER", {"zone_id": zid, "trades": zone.trade_count, "reason": zone.invalidation_reason})
+        except Exception as e:
+            logger.error(f"❌ [{self.symbol}] Ошибка в блоке rearm: {e}", exc_info=True)
 
         self._save_active_zones()
 
