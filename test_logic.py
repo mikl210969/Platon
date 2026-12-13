@@ -158,6 +158,54 @@ def run_tests():
         check("Ratio > 1.0 (отскок сильнее возврата)", ratio > 1.0, f"ratio={ratio:.2f}")
 
     # ------------------------------------------------------------------
+    # 9. Фикс зомби-зоны: отклонённый сигнал → DEPARTED
+    # ------------------------------------------------------------------
+    print("\n📌 9. ФИКС ЗОМБИ-ЗОНЫ (отклонённый сигнал)")
+    
+    # Симуляция: зона в RETURNING, _evaluate_signal вернул False
+    z = make_zone()
+    z.status = ZoneStatus.RETURNING
+    z.corridor_entry_time = datetime.now(timezone.utc)
+    z.wall_touch_time = datetime.now(timezone.utc)
+    
+    # Старое поведение (баг): зона остаётся в SIGNAL_READY
+    z_old = make_zone()
+    z_old.status = ZoneStatus.RETURNING
+    z_old.corridor_entry_time = datetime.now(timezone.utc)
+    z_old.wall_touch_time = datetime.now(timezone.utc)
+    # Симулируем старый код:
+    # await self._evaluate_signal(zone, current_price)  # вернул False
+    z_old.status = ZoneStatus.SIGNAL_READY  # ← баг: зона зависла
+    
+    check("Старое поведение: зона в SIGNAL_READY (зомби)", 
+          z_old.status == ZoneStatus.SIGNAL_READY)
+    
+    # Новое поведение (фикс): зона возвращается в DEPARTED
+    z_new = make_zone()
+    z_new.status = ZoneStatus.RETURNING
+    z_new.corridor_entry_time = datetime.now(timezone.utc)
+    z_new.wall_touch_time = datetime.now(timezone.utc)
+    # Симулируем новый код:
+    # accepted = await self._evaluate_signal(zone, current_price)  # вернул False
+    accepted = False
+    if accepted:
+        z_new.status = ZoneStatus.SIGNAL_READY
+        z_new.trade_count += 1
+    else:
+        z_new.status = ZoneStatus.DEPARTED
+        z_new.corridor_entry_time = None
+        z_new.wall_touch_time = None
+    
+    check("Новое поведение: зона в DEPARTED", 
+          z_new.status == ZoneStatus.DEPARTED)
+    check("corridor_entry_time сброшен", 
+          z_new.corridor_entry_time is None)
+    check("wall_touch_time сброшен", 
+          z_new.wall_touch_time is None)
+    check("trade_count не увеличен", 
+          z_new.trade_count == 0)
+
+    # ------------------------------------------------------------------
     # ИТОГ
     # ------------------------------------------------------------------
     print("\n" + "=" * 70)

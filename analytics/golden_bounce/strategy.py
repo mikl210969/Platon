@@ -631,9 +631,15 @@ class GoldenBounceStrategy:
                     return_bars = zone.calculate_return_bars()
                     logger.info(f"🔄 [{self.symbol}] ZONE RETURNING: {zone.id} ({zone.trade_side}) @ {zone.price} | "
                                 f"return_bars={return_bars} | CumDelta: {zone.cumulative_delta:.2f}")
-                    await self._evaluate_signal(zone, current_price)
-                    zone.status = ZoneStatus.SIGNAL_READY
-                    zone.trade_count += 1  # ✅ уровень использован ещё раз
+                    accepted = await self._evaluate_signal(zone, current_price)
+                    if accepted:
+                        zone.status = ZoneStatus.SIGNAL_READY
+                        zone.trade_count += 1
+                    else:
+                        zone.status = ZoneStatus.DEPARTED
+                        zone.corridor_entry_time = None
+                        zone.wall_touch_time = None
+                        logger.info(f"🔄 [{self.symbol}] Zone {zone.id} отклонена фильтрами, возвращена в DEPARTED")
 
         self.active_zones = [z for z in self.active_zones if z.status != ZoneStatus.INVALIDATED]
 
@@ -738,12 +744,12 @@ class GoldenBounceStrategy:
             # Проверка cooldown
             if self._last_signal_attempt is not None and (now - self._last_signal_attempt).total_seconds() < self.signal_cooldown_sec:
                 self._log_autopsy("SIGNAL_REJECTED", {"zone_id": zone.id, "reason": "cooldown"})
-                return
+                return False
 
             # Проверка активной позиции
             if self.monitor is not None and self.monitor.has_active_position(self.symbol):
                 self._log_autopsy("SIGNAL_REJECTED", {"zone_id": zone.id, "reason": "position_exists_on_exchange"})
-                return
+                return False
 
             # ✅ ФИЛЬТР: bounce_to_return_ratio
             if getattr(self, 'return_filter_enabled', True):
@@ -757,7 +763,7 @@ class GoldenBounceStrategy:
                             "threshold": self.min_bounce_to_return_ratio
                         })
                         logger.info(f"⚠️ [{self.symbol}] BOUNCE_RATIO FILTER: ratio={ratio:.2f} < {self.min_bounce_to_return_ratio}, reject")
-                        return
+                        return False
                     else:
                         logger.info(f"✅ [{self.symbol}] BOUNCE_RATIO FILTER PASSED: ratio={ratio:.2f}")
 
@@ -767,17 +773,17 @@ class GoldenBounceStrategy:
                 active = sum(1 for p in getattr(self.monitor, "active_passports", []) if getattr(p, "symbol", None) == self.symbol and not is_terminal(getattr(p, "status", "CLOSED")))
                 if active >= self.max_active_per_symbol:
                     self._log_autopsy("SIGNAL_REJECTED", {"zone_id": zone.id, "reason": "soft_guard"})
-                    return
+                    return False
 
             # Проверка стены
             wall_status = self._get_wall_status(zone)
             if wall_status in ("GONE", "CONSUMED"):
                 await self._invalidate_zone(zone, "WALL_GONE" if wall_status == "GONE" else "WALL_CONSUMED")
-                return
+                return False
 
             # Проверка инструмента
             if not self._check_instrument_filter(zone):
-                return
+                return False
 
             # Получение ATR
             current_atr = self._get_current_atr()
@@ -793,7 +799,7 @@ class GoldenBounceStrategy:
                     "threshold": self.min_zone_volume
                 })
                 logger.info(f"⚠️ [{self.symbol}] ЗОНА ОТКЛОНЕНА: объём стены {zone.peak_volume} < {self.min_zone_volume} (слишком слабая)")
-                return
+                return False
 
             # Расчёт дельты
             delta_bounce = abs(zone.delta_bounce_snapshot)
@@ -808,7 +814,7 @@ class GoldenBounceStrategy:
             # Фильтр weak_bounce_absolute
             if delta_bounce < min_absolute_delta and departure_atr_mult < 2.0:
                 self._log_autopsy("SIGNAL_REJECTED", {"zone_id": zone.id, "reason": "weak_bounce_absolute", "delta_bounce": delta_bounce, "departure_atr_mult": departure_atr_mult})
-                return
+                return False
 
             # Фильтр weak_bounce_normalized
             delta_bounce_usd = delta_bounce * zone.price
@@ -816,7 +822,7 @@ class GoldenBounceStrategy:
             
             if normalized_bounce < 0.5:
                 self._log_autopsy("SIGNAL_REJECTED", {"zone_id": zone.id, "reason": "weak_bounce_normalized", "norm_delta": normalized_bounce})
-                return
+                return False
 
             # === ОБНОВЛЁННЫЙ ФИЛЬТР 2: Агрессивный возврат (DAR) ===
             dar_ratio = delta_bounce / max(delta_return, 1.0)
@@ -830,7 +836,7 @@ class GoldenBounceStrategy:
                     "threshold": self.min_dar_ratio
                 })
                 logger.info(f"⚠️ [{self.symbol}] ЗОНА ОТКЛОНЕНА: слабый DAR={dar_ratio:.2f} < {self.min_dar_ratio} (агрессивный возврат пробивает стену)")
-                return
+                return False
                 
             if delta_return < 10.0:
                 logger.info(f"🎯 [{self.symbol}] Zone {zone.id} ИДЕАЛЬНЫЙ РЕТЕСТ: delta_return={delta_return:.1f}")
@@ -899,7 +905,7 @@ class GoldenBounceStrategy:
                     "sl_source_attempted": "cluster" if cluster_boundary_price else "swing"
                 })
                 zone.last_rejection_reason = None
-                return
+                return False
 
             # Проверка дистанции SL
             max_distance_atr_mult = cluster_sl_cfg.get("max_distance_atr_mult", 3.0)
@@ -943,7 +949,7 @@ class GoldenBounceStrategy:
                             "cluster_dist_atr": round(final_sl_dist_atr, 2),
                             "cluster_dist_pct": round(final_sl_dist_pct, 4),
                         })
-                        return
+                        return False
                     
                     sl_source = "swing"
                     sl_dist = abs(levels["entry"] - levels["sl"])
@@ -970,7 +976,7 @@ class GoldenBounceStrategy:
                         "final_sl_dist_atr": round(final_sl_dist_atr, 2),
                         "final_sl_dist_pct": round(final_sl_dist_pct, 4),
                     })
-                    return
+                    return False
 
             # Финальная проверка R:R
             sl_dist = abs(levels["entry"] - levels["sl"])
@@ -979,7 +985,7 @@ class GoldenBounceStrategy:
 
             if sl_dist <= 0:
                 self._log_autopsy("SIGNAL_REJECTED", {"zone_id": zone.id, "reason": "zero_sl_distance"})
-                return
+                return False
 
             # === НОВЫЙ ФИЛЬТР: Минимальное расстояние до SL в ATR ===
             final_sl_dist_atr = sl_dist / current_atr if current_atr > 0 else 0
@@ -997,13 +1003,13 @@ class GoldenBounceStrategy:
             rr_ratio = tp2_dist / sl_dist
             if rr_ratio < self.min_rr_ratio:
                 self._log_autopsy("SIGNAL_REJECTED", {"zone_id": zone.id, "reason": "poor_RR_ratio", "rr_ratio": round(rr_ratio, 3)})
-                return
+                return False
 
             # ✅ НОВОЕ: Проверка TP1 R:R
             rr_tp1 = tp1_dist / sl_dist
             if rr_tp1 < 1.0:
                 self._log_autopsy("SIGNAL_REJECTED", {"zone_id": zone.id, "reason": "rr_tp1_too_low", "rr_tp1": round(rr_tp1, 3)})
-                return
+                return False
 
             logger.info(f"✅ [{self.symbol}] Zone {zone.id} ПРОШЛА ВСЕ ФИЛЬТРЫ! Создаем паспорт...")
             self._last_signal_attempt = now
@@ -1011,7 +1017,7 @@ class GoldenBounceStrategy:
             self._passport_attempts = [t for t in self._passport_attempts if (now - t).total_seconds() < 3600]
             
             await self._create_passport(zone, levels, False)
-            
+            return True
         except Exception as e:
             logger.error(f"❌ [{self.symbol}] Ошибка в _evaluate_signal: {e}", exc_info=True)
             self._log_autopsy("SIGNAL_REJECTED", {"zone_id": zone.id, "reason": "exception", "error": str(e)})
