@@ -632,17 +632,6 @@ class GoldenBounceStrategy:
                                 # Цена в пределах порога — ждём
                                 continue
 
-                    # ✅ v3.7.1: после разворота ждём реального возврата цены к стене (в пределах 1 тика)
-                    # Без этого сигнал даётся мгновенно, как только цена оказалась в широком коридоре.
-                    if zone.final_extreme_confirmed and zone.wall_touch_time is None:
-                        if abs(current_price - hp) > tick_size:
-                            # Цена ещё не вернулась к стене — ждём, не проверяем фазы
-                            continue
-                        else:
-                            # Цена реально коснулась стены — фиксируем касание
-                            zone.wall_touch_time = now
-                            logger.info(f"🎯 [{self.symbol}] Zone {zone.id} WALL TOUCH после разворота: {current_price:.4f} (стена {hp:.4f})")
-
                     # ✅ ДВУХФАЗНАЯ ПРОВЕРКА ВОЗВРАТА
 
                     # Фаза 1: широкий коридор (0.5 ATR от стены, мин 10 тиков)
