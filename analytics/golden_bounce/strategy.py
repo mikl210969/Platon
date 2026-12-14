@@ -562,13 +562,19 @@ class GoldenBounceStrategy:
                 if zone.is_return_expired(now):
                     await self._invalidate_zone(zone, "RETURN_TIMEOUT")
                 else:
+                    # ✅ v3.7.2: единое объявление tick_size и hp (устраняет Pylance-ошибки и дублирование)
+                    tick_size_map = {"SOLUSDT": 0.01, "BTCUSDT": 0.1, "ETHUSDT": 0.01,
+                                     "LINKUSDT": 0.001, "BNBUSDT": 0.01, "AVAXUSDT": 0.001, "XRPUSDT": 0.0001}
+                    tick_size = tick_size_map.get(self.symbol, 0.01)
+
+                    # FIX: high_price может быть None после загрузки зоны из файла.
+                    if zone.high_price is None:
+                        zone.high_price = zone.price
+                    hp: float = zone.high_price
+
                     # ✅ v3.6: анти-спам — если зона ждёт выхода из коридора после отклонения
                     if zone.awaiting_corridor_exit:
-                        tick_size_map = {"SOLUSDT": 0.01, "BTCUSDT": 0.1, "ETHUSDT": 0.01,
-                                        "LINKUSDT": 0.001, "BNBUSDT": 0.01, "AVAXUSDT": 0.001, "XRPUSDT": 0.0001}
-                        tick_size = tick_size_map.get(self.symbol, 0.01)
                         phase1_width = max(current_atr * 0.5, tick_size * 10)
-                        hp = zone.high_price if zone.high_price is not None else zone.price
                         in_phase1 = (hp - phase1_width) <= current_price <= (hp + phase1_width)
 
                         if in_phase1:
@@ -584,17 +590,13 @@ class GoldenBounceStrategy:
 
                     # ✅ v3.7: трейлинг extreme — ищем истинное дно/вершину отката
                     if not zone.final_extreme_confirmed:
-                        tick_size_map = {"SOLUSDT": 0.01, "BTCUSDT": 0.1, "ETHUSDT": 0.01,
-                                        "LINKUSDT": 0.001, "BNBUSDT": 0.01, "AVAXUSDT": 0.001, "XRPUSDT": 0.0001}
-                        tick_size = tick_size_map.get(self.symbol, 0.01)
-                        
                         # Порог разворота: в ATR зоны, не в текущем ATR
                         reversal_threshold = max(0.5 * zone.atr_at_creation, 2 * tick_size)
-                        
-                        # ✅ Проверка: extreme_price должен быть установлен
+
+                        # Проверка: extreme_price должен быть установлен
                         if zone.extreme_price is None:
                             continue
-                        
+
                         if zone.side == "ask":  # SHORT: цена падает после отскока
                             if current_price < zone.extreme_price:
                                 # Цена продолжает падать — обновляем extreme
@@ -605,8 +607,9 @@ class GoldenBounceStrategy:
                                 zone.final_extreme_confirmed = True
                                 zone.final_extreme_price = zone.extreme_price
                                 zone.return_phase = 1
+                                zone.wall_touch_time = None  # v3.7.2: сброс — требовать нового возврата к стене
                                 logger.info(f"🎯 [{self.symbol}] Zone {zone.id} FINAL EXTREME (SHORT): {zone.final_extreme_price:.4f} "
-                                           f"(reversal_threshold={reversal_threshold:.4f})")
+                                            f"(reversal_threshold={reversal_threshold:.4f})")
                                 continue
                             else:
                                 # Цена в пределах порога — ждём
@@ -621,34 +624,36 @@ class GoldenBounceStrategy:
                                 zone.final_extreme_confirmed = True
                                 zone.final_extreme_price = zone.extreme_price
                                 zone.return_phase = 1
+                                zone.wall_touch_time = None  # v3.7.2: сброс — требовать нового возврата к стене
                                 logger.info(f"🎯 [{self.symbol}] Zone {zone.id} FINAL EXTREME (LONG): {zone.final_extreme_price:.4f} "
-                                           f"(reversal_threshold={reversal_threshold:.4f})")
+                                            f"(reversal_threshold={reversal_threshold:.4f})")
                                 continue
                             else:
                                 # Цена в пределах порога — ждём
                                 continue
 
-                    # ✅ Передаем tick_size для расчета адаптивного коридора
-                    tick_size_map = {"SOLUSDT": 0.01, "BTCUSDT": 0.1, "ETHUSDT": 0.01,
-                                    "LINKUSDT": 0.001, "BNBUSDT": 0.01, "AVAXUSDT": 0.001, "XRPUSDT": 0.0001}
-                    tick_size = tick_size_map.get(self.symbol, 0.01)
-
-                    # ✅ FIX: high_price может быть None после загрузки зоны из файла.
-                    if zone.high_price is None:
-                        zone.high_price = zone.price
-                    hp: float = zone.high_price
+                    # ✅ v3.7.1: после разворота ждём реального возврата цены к стене (в пределах 1 тика)
+                    # Без этого сигнал даётся мгновенно, как только цена оказалась в широком коридоре.
+                    if zone.final_extreme_confirmed and zone.wall_touch_time is None:
+                        if abs(current_price - hp) > tick_size:
+                            # Цена ещё не вернулась к стене — ждём, не проверяем фазы
+                            continue
+                        else:
+                            # Цена реально коснулась стены — фиксируем касание
+                            zone.wall_touch_time = now
+                            logger.info(f"🎯 [{self.symbol}] Zone {zone.id} WALL TOUCH после разворота: {current_price:.4f} (стена {hp:.4f})")
 
                     # ✅ ДВУХФАЗНАЯ ПРОВЕРКА ВОЗВРАТА
-                    
+
                     # Фаза 1: широкий коридор (0.5 ATR от стены, мин 10 тиков)
                     phase1_width = max(current_atr * 0.5, tick_size * 10)
                     in_phase1 = (hp - phase1_width) <= current_price <= (hp + phase1_width)
-                    
+
                     if not in_phase1:
                         # Цена не в широком коридоре — сбрасываем фазу
                         zone.return_phase = 1
                         continue
-                    
+
                     if zone.return_phase == 1:
                         # Фаза 1: проверяем агрессивность возврата через DAR (безразмерная метрика)
                         bounce_delta = abs(zone.delta_bounce_snapshot)
@@ -660,27 +665,27 @@ class GoldenBounceStrategy:
                             logger.info(f"⚠️ [{self.symbol}] Агрессивный возврат: DAR={dar:.2f} < 1.0, invalidate")
                             await self._invalidate_zone(zone, "AGGRESSIVE_RETURN")
                             continue
-                        
+
                         # Фаза 1 пройдена — переходим к Фазе 2
                         zone.return_phase = 2
                         logger.info(f"✅ [{self.symbol}] Фаза 1 пройдена: DAR={dar:.2f}, переходим к Фазе 2")
-                    
+
                     # Фаза 2: узкий коридор (0.1 ATR от стены, мин 3 тика)
                     phase2_width = max(current_atr * 0.1, tick_size * 3)
                     in_phase2 = (hp - phase2_width) <= current_price <= (hp + phase2_width)
-                    
+
                     if not in_phase2:
                         # Цена в широком коридоре, но не в узком — ждём
                         continue
-                    
+
                     # Цена в узком коридоре — меняем статус и вызываем _evaluate_signal
                     zone.status = ZoneStatus.RETURNING
                     zone.corridor_entry_time = now
-                    
+
                     if abs(current_price - hp) <= tick_size:
                         if zone.wall_touch_time is None:
                             zone.wall_touch_time = now
-                    
+
                     return_bars = zone.calculate_return_bars()
                     logger.info(f"🔄 [{self.symbol}] ZONE RETURNING: {zone.id} ({zone.trade_side}) @ {zone.price} | "
                                 f"return_bars={return_bars} | CumDelta: {zone.cumulative_delta:.2f}")
@@ -694,7 +699,7 @@ class GoldenBounceStrategy:
                         zone.wall_touch_time = None
                         zone.awaiting_corridor_exit = True  # v3.6: ждём выхода из коридора
                         logger.info(f"🔄 [{self.symbol}] Zone {zone.id} отклонена фильтрами, возвращена в DEPARTED (awaiting_corridor_exit=True)")
-                        
+
         self.active_zones = [z for z in self.active_zones if z.status != ZoneStatus.INVALIDATED]
 
         try:
@@ -706,9 +711,9 @@ class GoldenBounceStrategy:
                 zone = next((z for z in self.active_zones if z.id == zid), None)
                 if zone is None:
                     continue
-                
+
                 passport_status = getattr(passport, "status", "CLOSED")
-                
+
                 # Если ордер не исполнился — просто сбрасываем зону, не тратим попытку
                 if passport_status == "ORDER_CANCELLED":
                     zone.status = ZoneStatus.CONFIRMED
@@ -725,11 +730,13 @@ class GoldenBounceStrategy:
                     zone.corridor_entry_time = None
                     zone.orderbook_snapshot = None
                     zone.last_rejection_reason = None
+                    zone.final_extreme_confirmed = False  # v3.7.2: сброс трейлинга
+                    zone.final_extreme_price = None
                     zone.trade_count = max(0, zone.trade_count - 1)  # откатываем счётчик
                     logger.info(f"🔄 [{self.symbol}] RESET (cancel): {zone.id} @ {zone.price} | trades={zone.trade_count}")
                     self._log_autopsy("ZONE_RESET_CANCEL", {"zone_id": zone.id, "trades": zone.trade_count})
                     continue
-                
+
                 # Если сделка была (CLOSED/SL/TP/BE) — полноценный ре-арм
                 if self.rearm_enabled and zone.trade_count < self.max_trades_per_zone:
                     self._rearm_zone(zone, f"passport {getattr(passport, 'passport_id', '?')} closed ({passport_status})")
