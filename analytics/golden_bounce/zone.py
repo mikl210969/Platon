@@ -82,6 +82,9 @@ class GBZone:
     # v3.7: трейлинг extreme в фазе DEPARTED
     final_extreme_confirmed: bool = False
     final_extreme_price: Optional[float] = None
+    
+    # v3.8: флаг размещения ордера (зона ждёт филла, не пересчитывает фазы)
+    order_placed: bool = False
 
     @property
     def trade_side(self) -> str:
@@ -362,6 +365,7 @@ class GBZone:
         # v3.7: сброс трейлинга extreme
         self.final_extreme_confirmed = False
         self.final_extreme_price = None
+        self.order_placed = False  # v3.8: сброс флага ордера
 
     def find_cluster_boundary(self, tick_size: float, cfg: Optional[dict] = None,
                               start_price: Optional[float] = None,
@@ -861,6 +865,7 @@ class GBZone:
             "awaiting_corridor_exit": self.awaiting_corridor_exit,
             "final_extreme_confirmed": self.final_extreme_confirmed,
             "final_extreme_price": self.final_extreme_price,
+            "order_placed": self.order_placed,  # v3.8
         }
 
     @classmethod
@@ -927,5 +932,6 @@ class GBZone:
             awaiting_corridor_exit=data.get("awaiting_corridor_exit", False),
             final_extreme_confirmed=data.get("final_extreme_confirmed", False),
             final_extreme_price=data.get("final_extreme_price"),
+            order_placed=data.get("order_placed", False),  # v3.8
         )
         return zone

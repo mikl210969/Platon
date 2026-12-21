@@ -269,6 +269,33 @@ class GoldenBounceStrategy:
                     f"trades={zone.trade_count}/{self.max_trades_per_zone} | {reason}")
         self._log_autopsy("ZONE_REARMED", {"zone_id": zone.id, "trades": zone.trade_count, "reason": reason})
 
+    async def _cancel_order_and_kill_zone(self, zone: GBZone, reason: str):
+        """
+        v3.8: Отменяет ордер на бирже и убивает зону.
+        Используется для DELTA_KILL и TTL_EXPIRED.
+        """
+        zone.status = ZoneStatus.INVALIDATED
+        zone.invalidation_reason = reason
+
+        pending = self._pending_entries.pop(zone.id, None)
+        if pending is not None and self.om is not None:
+            try:
+                state = await self.om.cancel_entry_order(pending, f"SELF_{reason}")
+                if state == "FILLED":
+                    logger.info(f"✅ [{self.symbol}] Гонка cancel-vs-fill: вход по зоне {zone.id} исполнился до отмены")
+                    zone.status = ZoneStatus.INVALIDATED
+                    zone.invalidation_reason = "FILLED_BEFORE_CANCEL"
+                else:
+                    logger.info(f"✅ [{self.symbol}] Ордер отменён: {reason}")
+            except Exception as e:
+                logger.error(f"❌ [{self.symbol}] Ошибка отмены ордера при {reason}: {e}")
+
+        self._log_autopsy("ZONE_KILLED", {
+            "zone_id": zone.id,
+            "reason": reason,
+            "trades": zone.trade_count
+        })
+
     def _log_autopsy(self, event: str, data: Dict[str, Any]):
         try:
             import json
@@ -562,112 +589,105 @@ class GoldenBounceStrategy:
                 if zone.is_return_expired(now):
                     await self._invalidate_zone(zone, "RETURN_TIMEOUT")
                 else:
-                    # ✅ v3.7.2: единое объявление tick_size и hp (устраняет Pylance-ошибки и дублирование)
+                    # ✅ v3.8: Если ордер уже размещён — зона в режиме ожидания филла.
+                    # Не пересчитываем фазы, только следим за kill switch (дельта).
+                    if zone.order_placed:
+                        bounce_delta = abs(zone.delta_bounce_snapshot)
+                        return_delta = abs(zone.cumulative_delta - zone.delta_bounce_snapshot)
+                        dar = bounce_delta / max(return_delta, 1.0)
+                        
+                        if dar < 1.0:
+                            logger.info(f"⛔ [{self.symbol}] DELTA_KILL: Zone {zone.id} DAR={dar:.2f} < 1.0, отменяем ордер")
+                            await self._cancel_order_and_kill_zone(zone, "DELTA_KILL")
+                        # Во всех остальных случаях зона просто ждёт (филл или TTL)
+                        continue
+
+                    # ✅ v3.7.2: единое объявление tick_size и hp
                     tick_size_map = {"SOLUSDT": 0.01, "BTCUSDT": 0.1, "ETHUSDT": 0.01,
                                      "LINKUSDT": 0.001, "BNBUSDT": 0.01, "AVAXUSDT": 0.001, "XRPUSDT": 0.0001}
                     tick_size = tick_size_map.get(self.symbol, 0.01)
 
-                    # FIX: high_price может быть None после загрузки зоны из файла.
                     if zone.high_price is None:
                         zone.high_price = zone.price
                     hp: float = zone.high_price
 
-                    # ✅ v3.6: анти-спам — если зона ждёт выхода из коридора после отклонения
+                    # ✅ v3.6: анти-спам
                     if zone.awaiting_corridor_exit:
                         phase1_width = max(current_atr * 0.5, tick_size * 10)
                         in_phase1 = (hp - phase1_width) <= current_price <= (hp + phase1_width)
 
                         if in_phase1:
-                            # Цена всё ещё в коридоре — ждём выхода, не спамим
                             continue
                         else:
-                            # Цена вышла из коридора — сбрасываем флаг и продолжаем
                             zone.awaiting_corridor_exit = False
                             zone.return_phase = 1
                             zone.corridor_entry_time = None
                             zone.wall_touch_time = None
                             logger.info(f"🔄 [{self.symbol}] Zone {zone.id} вышла из коридора, продолжаем мониторинг")
 
-                    # ✅ v3.7: трейлинг extreme — ищем истинное дно/вершину отката
+                    # ✅ v3.7: трейлинг extreme
                     if not zone.final_extreme_confirmed:
-                        # Порог разворота: в ATR зоны, не в текущем ATR
                         reversal_threshold = max(0.5 * zone.atr_at_creation, 2 * tick_size)
 
-                        # Проверка: extreme_price должен быть установлен
                         if zone.extreme_price is None:
                             continue
 
-                        if zone.side == "ask":  # SHORT: цена падает после отскока
+                        if zone.side == "ask":
                             if current_price < zone.extreme_price:
-                                # Цена продолжает падать — обновляем extreme
                                 zone.extreme_price = current_price
                                 continue
                             elif current_price > zone.extreme_price + reversal_threshold:
-                                # Разворот вверх — фиксируем финальный extreme
                                 zone.final_extreme_confirmed = True
                                 zone.final_extreme_price = zone.extreme_price
                                 zone.return_phase = 1
-                                zone.wall_touch_time = None  # v3.7.2: сброс — требовать нового возврата к стене
+                                zone.wall_touch_time = None
                                 logger.info(f"🎯 [{self.symbol}] Zone {zone.id} FINAL EXTREME (SHORT): {zone.final_extreme_price:.4f} "
                                             f"(reversal_threshold={reversal_threshold:.4f})")
                                 continue
                             else:
-                                # Цена в пределах порога — ждём
                                 continue
-                        else:  # LONG: цена растёт после отскока
+                        else:
                             if current_price > zone.extreme_price:
-                                # Цена продолжает расти — обновляем extreme
                                 zone.extreme_price = current_price
                                 continue
                             elif current_price < zone.extreme_price - reversal_threshold:
-                                # Разворот вниз — фиксируем финальный extreme
                                 zone.final_extreme_confirmed = True
                                 zone.final_extreme_price = zone.extreme_price
                                 zone.return_phase = 1
-                                zone.wall_touch_time = None  # v3.7.2: сброс — требовать нового возврата к стене
+                                zone.wall_touch_time = None
                                 logger.info(f"🎯 [{self.symbol}] Zone {zone.id} FINAL EXTREME (LONG): {zone.final_extreme_price:.4f} "
                                             f"(reversal_threshold={reversal_threshold:.4f})")
                                 continue
                             else:
-                                # Цена в пределах порога — ждём
                                 continue
 
                     # ✅ ДВУХФАЗНАЯ ПРОВЕРКА ВОЗВРАТА
-
-                    # Фаза 1: широкий коридор (0.5 ATR от стены, мин 10 тиков)
                     phase1_width = max(current_atr * 0.5, tick_size * 10)
                     in_phase1 = (hp - phase1_width) <= current_price <= (hp + phase1_width)
 
                     if not in_phase1:
-                        # Цена не в широком коридоре — сбрасываем фазу
                         zone.return_phase = 1
                         continue
 
                     if zone.return_phase == 1:
-                        # Фаза 1: проверяем агрессивность возврата через DAR (безразмерная метрика)
                         bounce_delta = abs(zone.delta_bounce_snapshot)
                         return_delta = abs(zone.cumulative_delta - zone.delta_bounce_snapshot)
                         dar = bounce_delta / max(return_delta, 1.0)
 
                         if dar < 1.0:
-                            # Возвратная дельта >= bounce-дельты → явно агрессивный возврат → стену пробьют
                             logger.info(f"⚠️ [{self.symbol}] Агрессивный возврат: DAR={dar:.2f} < 1.0, invalidate")
                             await self._invalidate_zone(zone, "AGGRESSIVE_RETURN")
                             continue
 
-                        # Фаза 1 пройдена — переходим к Фазе 2
                         zone.return_phase = 2
                         logger.info(f"✅ [{self.symbol}] Фаза 1 пройдена: DAR={dar:.2f}, переходим к Фазе 2")
 
-                    # Фаза 2: узкий коридор (0.1 ATR от стены, мин 3 тика)
                     phase2_width = max(current_atr * 0.1, tick_size * 3)
                     in_phase2 = (hp - phase2_width) <= current_price <= (hp + phase2_width)
 
                     if not in_phase2:
-                        # Цена в широком коридоре, но не в узком — ждём
                         continue
 
-                    # Цена в узком коридоре — меняем статус и вызываем _evaluate_signal
                     zone.status = ZoneStatus.RETURNING
                     zone.corridor_entry_time = now
 
@@ -686,7 +706,7 @@ class GoldenBounceStrategy:
                         zone.status = ZoneStatus.DEPARTED
                         zone.corridor_entry_time = None
                         zone.wall_touch_time = None
-                        zone.awaiting_corridor_exit = True  # v3.6: ждём выхода из коридора
+                        zone.awaiting_corridor_exit = True
                         logger.info(f"🔄 [{self.symbol}] Zone {zone.id} отклонена фильтрами, возвращена в DEPARTED (awaiting_corridor_exit=True)")
 
         self.active_zones = [z for z in self.active_zones if z.status != ZoneStatus.INVALIDATED]
@@ -703,27 +723,20 @@ class GoldenBounceStrategy:
 
                 passport_status = getattr(passport, "status", "CLOSED")
 
-                # Если ордер не исполнился — просто сбрасываем зону, не тратим попытку
+                # ✅ v3.8: Ордер не исполнился — зона умирает (правило "один ордер на уровень")
                 if passport_status == "ORDER_CANCELLED":
-                    zone.status = ZoneStatus.CONFIRMED
-                    zone.return_phase = 1
-                    zone.red_candles_below_wall = 0
-                    zone.last_low_below_wall = 0.0
-                    zone.bounce_confirmed_by_candles = False
-                    zone.departure_confirmed_at = None
-                    zone.extreme_price = None
-                    zone.high_price = None
-                    zone.delta_pullback = 0.0
-                    zone.delta_bounce_snapshot = zone.cumulative_delta
-                    zone.wall_touch_time = None
-                    zone.corridor_entry_time = None
-                    zone.orderbook_snapshot = None
-                    zone.last_rejection_reason = None
-                    zone.final_extreme_confirmed = False  # v3.7.2: сброс трейлинга
-                    zone.final_extreme_price = None
-                    zone.trade_count = max(0, zone.trade_count - 1)  # откатываем счётчик
-                    logger.info(f"🔄 [{self.symbol}] RESET (cancel): {zone.id} @ {zone.price} | trades={zone.trade_count}")
-                    self._log_autopsy("ZONE_RESET_CANCEL", {"zone_id": zone.id, "trades": zone.trade_count})
+                    cancel_source = getattr(passport, "cancel_source", "UNKNOWN")
+                    if cancel_source == "SELF_TIMER":
+                        reason = "TTL_EXPIRED"
+                    elif cancel_source == "SELF_DELTA_KILL":
+                        reason = "DELTA_KILL"
+                    else:
+                        reason = "ORDER_CANCELLED"
+
+                    zone.status = ZoneStatus.INVALIDATED
+                    zone.invalidation_reason = reason
+                    logger.info(f"⛔ [{self.symbol}] Zone {zone.id} закрыта: {reason}")
+                    self._log_autopsy("ZONE_CLOSED", {"zone_id": zone.id, "reason": reason, "trades": zone.trade_count})
                     continue
 
                 # Если сделка была (CLOSED/SL/TP/BE) — полноценный ре-арм
@@ -1194,6 +1207,7 @@ class GoldenBounceStrategy:
             if self.om:
                 try:
                     await self.om.place_entry_order(passport, limit_price=str(limit_price), timeout_seconds=int(self.entry_order_ttl_sec), zone_id=zone.id)
+                    zone.order_placed = True  # ✅ v3.8: ордер размещён, зона переходит в режим ожидания филла
                     logger.info(f"✅ [{self.symbol}] Passport handed over to OrderManager successfully.")
                     self._pending_entries[zone.id] = passport
                 except Exception as om_error:

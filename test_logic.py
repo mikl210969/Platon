@@ -293,6 +293,33 @@ def run_tests():
           f"restored={z_restored.final_extreme_price}")
 
     # ------------------------------------------------------------------
+    # 12. Флаг order_placed
+    # ------------------------------------------------------------------
+    print("\n📌 12. ФЛАГ ORDER_PLACED")
+    z = make_zone()
+    check("order_placed по умолчанию = False", z.order_placed is False)
+    z.order_placed = True
+    check("order_placed можно установить", z.order_placed is True)
+
+    # ------------------------------------------------------------------
+    # 13. reset_for_rearm сбрасывает order_placed
+    # ------------------------------------------------------------------
+    print("\n📌 13. RESET_FOR_REARM СБРАСЫВАЕТ ORDER_PLACED")
+    z.order_placed = True
+    z.reset_for_rearm()
+    check("reset_for_rearm: order_placed → False", z.order_placed is False)
+
+    # ------------------------------------------------------------------
+    # 14. to_dict/from_dict сохраняют order_placed
+    # ------------------------------------------------------------------
+    print("\n📌 14. СЕРИАЛИЗАЦИЯ ORDER_PLACED")
+    z.order_placed = True
+    d = z.to_dict()
+    check("to_dict: order_placed есть", "order_placed" in d)
+    z_restored = GBZone.from_dict(d)
+    check("from_dict: order_placed восстановлен", z_restored.order_placed is True)
+
+    # ------------------------------------------------------------------
     # ИТОГ
     # ------------------------------------------------------------------
     print("\n" + "=" * 70)
