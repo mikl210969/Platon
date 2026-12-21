@@ -94,6 +94,7 @@ class GoldenBounceStrategy:
         self.max_zones_per_hour = int(health.get("max_zones_per_hour", 60))
         self.entry_order_ttl_sec = float(health.get("entry_order_ttl_sec", 600))
         self.min_departure_atr_mult = float(health.get("min_departure_atr_mult", 0.8))
+        self.min_return_bars = int(health.get("min_return_bars", 4))  # v3.9: мин. время возврата
         self.sl_buffer_pct = float(health.get("sl_buffer_pct", 0.002))
         self.min_bounce_to_return_ratio = float(health.get("min_bounce_to_return_ratio", 1.0))
         self.return_filter_enabled = health.get("return_filter_enabled", True)
@@ -216,6 +217,11 @@ class GoldenBounceStrategy:
             if isinstance(atr_value, (int, float)) and atr_value > 0: return float(atr_value)
         except Exception: pass
         return 0.5
+
+    def _get_min_departure_atr_mult(self) -> float:
+        """v3.9: Индивидуальный порог отката по инструменту с фолбэком на общий."""
+        instr_cfg = self.config.get("instruments", {}).get(self.symbol, {})
+        return float(instr_cfg.get("min_departure_atr_mult", self.min_departure_atr_mult))
 
     def _current_atr_bps(self, atr: float, price: float) -> float:
         if price <= 0: return 0.0
@@ -389,7 +395,7 @@ class GoldenBounceStrategy:
                 # ✅ Проверяем отскок по агрегированной 5-минутной свече
                 for zone in self.active_zones:
                     if zone.status == ZoneStatus.CONFIRMED:
-                        if zone.check_departure(agg_candle, self.min_departure_atr_mult):
+                        if zone.check_departure(agg_candle, self._get_min_departure_atr_mult()):
                             dept = abs(zone.price - (zone.extreme_price or zone.price))
                             logger.info(f"📉 [{self.symbol}] ZONE DEPARTED: {zone.id} ({zone.trade_side}) @ {zone.price} | Extreme: {zone.extreme_price} | Dept: {dept:.2f}")
                             zone.status = ZoneStatus.DEPARTED
@@ -812,6 +818,18 @@ class GoldenBounceStrategy:
             # Проверка активной позиции
             if self.monitor is not None and self.monitor.has_active_position(self.symbol):
                 self._log_autopsy("SIGNAL_REJECTED", {"zone_id": zone.id, "reason": "position_exists_on_exchange"})
+                return False
+
+            # ✅ v3.9: Фильтр минимального времени возврата (20 минут = 4 бара)
+            return_bars = zone.calculate_return_bars()
+            if return_bars is not None and return_bars < self.min_return_bars:
+                self._log_autopsy("SIGNAL_REJECTED", {
+                    "zone_id": zone.id,
+                    "reason": "return_too_fast",
+                    "return_bars": return_bars,
+                    "threshold": self.min_return_bars
+                })
+                logger.info(f"⏳ [{self.symbol}] RETURN_BARS FILTER: {return_bars} < {self.min_return_bars}, reject (возврат слишком быстрый)")
                 return False
 
             # ✅ ФИЛЬТР: bounce_to_return_ratio
