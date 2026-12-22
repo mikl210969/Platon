@@ -104,7 +104,7 @@ trading:
         max_zones_per_hour: 60
         entry_order_ttl_sec: 300
         min_departure_atr_mult: 0.8
-        min_return_bars: 4             # v3.9: мин. время возврата (4 бара × 5 мин = 20 минут)
+        min_return_bars: 1             # v3.11: защита от мусора (не фильтр агрессии — DAR делает эту работу)
         wall_broken_atr_mult: 0.1
         min_bounce_to_return_ratio: 0.5
         return_filter_enabled: true
