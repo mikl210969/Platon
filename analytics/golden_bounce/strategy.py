@@ -1,7 +1,8 @@
 """
 Golden Bounce Strategy2132.
-Версия: v3.4 (Шаг 1). Мультивалютная, USDT-ориентированный риск, Swing SL, early_BE, 
-инструмент-специфичные фильтры + подготовка к кластерному SL.
+Версия: v3.12 (Tick-based SL/TP protection + min_return_bars=1)
+Мультивалютная, USDT-ориентированный риск, Swing SL, early_BE, 
+инструмент-специфичные фильтры + защита от микро-шума в тиках.
 """
 
 import logging
@@ -94,7 +95,14 @@ class GoldenBounceStrategy:
         self.max_zones_per_hour = int(health.get("max_zones_per_hour", 60))
         self.entry_order_ttl_sec = float(health.get("entry_order_ttl_sec", 600))
         self.min_departure_atr_mult = float(health.get("min_departure_atr_mult", 0.8))
-        self.min_return_bars = int(health.get("min_return_bars", 4))  # v3.9: мин. время возврата
+        
+        # v3.11: защита от мусора (не фильтр агрессии, эту работу делает DAR)
+        self.min_return_bars = int(health.get("min_return_bars", 1))  
+        
+        # v3.12: защита от микро-шума и комиссий в абсолютных тиках
+        self.min_sl_distance_ticks = int(health.get("min_sl_distance_ticks", 10))
+        self.min_tp1_distance_ticks = int(health.get("min_tp1_distance_ticks", 5))
+        
         self.sl_buffer_pct = float(health.get("sl_buffer_pct", 0.002))
         self.min_bounce_to_return_ratio = float(health.get("min_bounce_to_return_ratio", 1.0))
         self.return_filter_enabled = health.get("return_filter_enabled", True)
@@ -127,7 +135,7 @@ class GoldenBounceStrategy:
         # ✅ ЗАГРУЗКА ЗОН ПРИ СТАРТЕ
         self._load_active_zones()
 
-        logger.info(f"✨ [{self.symbol}] GoldenBounceStrategy initialized (v3.4 Cluster SL + Opposite Cluster Check)")
+        logger.info(f"✨ [{self.symbol}] GoldenBounceStrategy initialized (v3.12 Tick-based SL/TP protection)")
 
 
     def _load_active_zones(self):
@@ -820,7 +828,7 @@ class GoldenBounceStrategy:
                 self._log_autopsy("SIGNAL_REJECTED", {"zone_id": zone.id, "reason": "position_exists_on_exchange"})
                 return False
 
-            # ✅ v3.9: Фильтр минимального времени возврата (20 минут = 4 бара)
+            # ✅ v3.11: Фильтр минимального времени возврата (1 бар = защита от мусора)
             return_bars = zone.calculate_return_bars()
             if return_bars is not None and return_bars < self.min_return_bars:
                 self._log_autopsy("SIGNAL_REJECTED", {
@@ -871,7 +879,6 @@ class GoldenBounceStrategy:
             if current_atr <= 0:
                 current_atr = 0.5
             
-            # === НОВЫЙ ФИЛЬТР 1: Проверка минимального объёма стены ===
             # === v3.10: Проверка объёма стены в долларах (вместо штук) ===
             instr_cfg = self.config.get("instruments", {}).get(self.symbol, {})
             min_wall_usd = instr_cfg.get("min_wall_value_usd", 1500)
@@ -1085,7 +1092,31 @@ class GoldenBounceStrategy:
                     "threshold": self.min_sl_distance_atr_mult
                 })
                 logger.info(f"⚠️ [{self.symbol}] ЗОНА ОТКЛОНЕНА: SL слишком близко к входу (ATR={final_sl_dist_atr:.3f} < {self.min_sl_distance_atr_mult})")
-                return
+                return False
+
+            # === v3.12: Минимальное расстояние до SL в тиках (защита от шума) ===
+            sl_dist_ticks = sl_dist / tick_size
+            if sl_dist_ticks < self.min_sl_distance_ticks:
+                self._log_autopsy("SIGNAL_REJECTED", {
+                    "zone_id": zone.id,
+                    "reason": "sl_too_close_ticks",
+                    "sl_dist_ticks": round(sl_dist_ticks, 1),
+                    "threshold": self.min_sl_distance_ticks
+                })
+                logger.info(f"⚠️ [{self.symbol}] ЗОНА ОТКЛОНЕНА: SL слишком близко ({sl_dist_ticks:.1f} тиков < {self.min_sl_distance_ticks})")
+                return False
+            
+            # === v3.12: Минимальное расстояние до TP1 в тиках (защита от комиссий) ===
+            tp1_dist_ticks = tp1_dist / tick_size
+            if tp1_dist_ticks < self.min_tp1_distance_ticks:
+                self._log_autopsy("SIGNAL_REJECTED", {
+                    "zone_id": zone.id,
+                    "reason": "tp1_too_close_ticks",
+                    "tp1_dist_ticks": round(tp1_dist_ticks, 1),
+                    "threshold": self.min_tp1_distance_ticks
+                })
+                logger.info(f"⚠️ [{self.symbol}] ЗОНА ОТКЛОНЕНА: TP1 слишком близко ({tp1_dist_ticks:.1f} тиков < {self.min_tp1_distance_ticks})")
+                return False
 
             # Проверка TP2 R:R
             rr_ratio = tp2_dist / sl_dist
