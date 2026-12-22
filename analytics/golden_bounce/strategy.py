@@ -872,14 +872,21 @@ class GoldenBounceStrategy:
                 current_atr = 0.5
             
             # === НОВЫЙ ФИЛЬТР 1: Проверка минимального объёма стены ===
-            if zone.peak_volume < self.min_zone_volume:
+            # === v3.10: Проверка объёма стены в долларах (вместо штук) ===
+            instr_cfg = self.config.get("instruments", {}).get(self.symbol, {})
+            min_wall_usd = instr_cfg.get("min_wall_value_usd", 1500)
+            zone_volume_usd = zone.peak_volume * zone.price
+
+            if zone_volume_usd < min_wall_usd:
                 self._log_autopsy("SIGNAL_REJECTED", {
                     "zone_id": zone.id, 
-                    "reason": "zone_volume_too_low", 
-                    "peak_volume": zone.peak_volume,
-                    "threshold": self.min_zone_volume
+                    "reason": "zone_volume_too_low_usd", 
+                    "zone_volume_usd": round(zone_volume_usd, 2),
+                    "threshold_usd": min_wall_usd,
+                    "peak_volume_units": zone.peak_volume,
+                    "price": zone.price
                 })
-                logger.info(f"⚠️ [{self.symbol}] ЗОНА ОТКЛОНЕНА: объём стены {zone.peak_volume} < {self.min_zone_volume} (слишком слабая)")
+                logger.info(f"⚠️ [{self.symbol}] ЗОНА ОТКЛОНЕНА: объём стены ${zone_volume_usd:.0f} < ${min_wall_usd:.0f} (слишком слабая)")
                 return False
 
             # Расчёт дельты
