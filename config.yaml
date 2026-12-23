@@ -111,7 +111,7 @@ trading:
         min_bounce_to_return_ratio: 0.0
         return_filter_enabled: true
         min_zone_volume: 50.0
-        min_dar_ratio: 3.0
+        min_dar_ratio: 1.5             # v3.14: снижено с 3.0 (используем max с фазой 1)
         rearm_enabled: true
         max_trades_per_zone: 2
 

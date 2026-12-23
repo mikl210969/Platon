@@ -1,6 +1,6 @@
 """
 Golden Bounce Strategy2132.
-Версия: v3.12 (Tick-based SL/TP protection + min_return_bars=1)
+Версия: v3.14 (DAR phase1 fixation + lower threshold)
 Мультивалютная, USDT-ориентированный риск, Swing SL, early_BE, 
 инструмент-специфичные фильтры + защита от микро-шума в тиках.
 """
@@ -69,7 +69,6 @@ class GoldenBounceStrategy:
         self.bar_history: List[Dict] = []
         self._current_bar_time_ms: int = 0
         
-        # ✅ Буферы для формирования 1-минутных свечей и их агрегации в 5-минутные
         self._1min_candles: List[Dict] = []
         self._last_5min_boundary: int = 0
         
@@ -77,7 +76,6 @@ class GoldenBounceStrategy:
         self.min_sl_distance_atr_mult = float(self.swing_sl_cfg.get("min_sl_distance_atr_mult", 0.5))
         self.instrument_filters = self.config.get("trading", {}).get("instrument_filters", {})
 
-        # ✅ ШАГ 1: Хранилище для последнего снапшота стакана
         self._latest_ob_snapshot: Optional[Dict[str, Any]] = None
 
         health = self.config.get("trading", {}).get("strategies", {}).get("golden_bounce", {}).get("health", {})
@@ -96,21 +94,18 @@ class GoldenBounceStrategy:
         self.entry_order_ttl_sec = float(health.get("entry_order_ttl_sec", 600))
         self.min_departure_atr_mult = float(health.get("min_departure_atr_mult", 0.8))
         
-        # v3.11: защита от мусора (не фильтр агрессии, эту работу делает DAR)
-        self.min_return_bars = int(health.get("min_return_bars", 1))  
+        self.min_return_bars = int(health.get("min_return_bars", 1))
         
-        # v3.12: защита от микро-шума и комиссий в абсолютных тиках
         self.min_sl_distance_ticks = int(health.get("min_sl_distance_ticks", 10))
         self.min_tp1_distance_ticks = int(health.get("min_tp1_distance_ticks", 5))
         
         self.sl_buffer_pct = float(health.get("sl_buffer_pct", 0.002))
-        self.min_bounce_to_return_ratio = float(health.get("min_bounce_to_return_ratio", 1.0))
+        self.min_bounce_to_return_ratio = float(health.get("min_bounce_to_return_ratio", 0.0))  # v3.14: отключён (DAR делает работу)
         self.return_filter_enabled = health.get("return_filter_enabled", True)
         self.tp1_fraction = float(health.get("tp1_fraction", 0.5))
         
-        # Новые фильтры качества зоны
         self.min_zone_volume = float(health.get("min_zone_volume", 50.0))
-        self.min_dar_ratio = float(health.get("min_dar_ratio", 3.0))
+        self.min_dar_ratio = float(health.get("min_dar_ratio", 1.5))  # v3.14: снижено с 3.0
 
         regime_cfg = self.config.get("trading", {}).get("strategies", {}).get("golden_bounce", {}).get("regime_shift", {})
         self.min_atr_ratio = float(regime_cfg.get("min_atr_ratio", 0.3))
@@ -132,14 +127,12 @@ class GoldenBounceStrategy:
         self.bus.subscribe(f"PUBLIC:ORDERBOOK:{symbol}", self._on_orderbook)
         self.bus.subscribe("ORDER:TIMER_CANCELLED", self._on_timer_cancelled)
 
-        # ✅ ЗАГРУЗКА ЗОН ПРИ СТАРТЕ
         self._load_active_zones()
 
-        logger.info(f"✨ [{self.symbol}] GoldenBounceStrategy initialized (v3.12 Tick-based SL/TP protection)")
+        logger.info(f"✨ [{self.symbol}] GoldenBounceStrategy initialized (v3.14 DAR fixation + threshold 1.5)")
 
 
     def _load_active_zones(self):
-        """Загружает активные зоны из файла при старте."""
         try:
             import json
             from pathlib import Path
@@ -156,7 +149,7 @@ class GoldenBounceStrategy:
             if not zones_data:
                 return
             
-            ttl_seconds = 172800.0  # 48 часов
+            ttl_seconds = 172800.0
             now = datetime.now(timezone.utc)
             loaded = 0
             
@@ -189,7 +182,10 @@ class GoldenBounceStrategy:
                         zone.extreme_price = float(z_data["max_price_after"])
                     
                     zone.cumulative_delta = float(z_data.get("cumulative_delta", 0.0))
-                    zone.return_phase = z_data.get("return_phase", 1)  # Восстановление фазы возврата
+                    zone.return_phase = z_data.get("return_phase", 1)
+                    # v3.14: восстановление DAR фазы 1 (если сохранён)
+                    if "dar_at_phase1" in z_data:
+                        zone.dar_at_phase1 = float(z_data["dar_at_phase1"])
                     
                     self.active_zones.append(zone)
                     loaded += 1
@@ -227,7 +223,6 @@ class GoldenBounceStrategy:
         return 0.5
 
     def _get_min_departure_atr_mult(self) -> float:
-        """v3.9: Индивидуальный порог отката по инструменту с фолбэком на общий."""
         instr_cfg = self.config.get("instruments", {}).get(self.symbol, {})
         return float(instr_cfg.get("min_departure_atr_mult", self.min_departure_atr_mult))
 
@@ -277,17 +272,12 @@ class GoldenBounceStrategy:
         elif state == "PENDING": logger.warning(f"⚠️ [{self.symbol}] Отмена входа по зоне {zone.id} не подтверждена")
 
     def _rearm_zone(self, zone: GBZone, reason: str):
-        """Возвращает зону в CONFIRMED после закрытия паспорта — уровень можно тестировать повторно."""
-        zone.reset_for_rearm()  # вся логика сброса полей теперь в zone.py
+        zone.reset_for_rearm()
         logger.info(f"🔁 [{self.symbol}] REARMED: {zone.id} ({zone.trade_side}) @ {zone.price} | "
                     f"trades={zone.trade_count}/{self.max_trades_per_zone} | {reason}")
         self._log_autopsy("ZONE_REARMED", {"zone_id": zone.id, "trades": zone.trade_count, "reason": reason})
 
     async def _cancel_order_and_kill_zone(self, zone: GBZone, reason: str):
-        """
-        v3.8: Отменяет ордер на бирже и убивает зону.
-        Используется для DELTA_KILL и TTL_EXPIRED.
-        """
         zone.status = ZoneStatus.INVALIDATED
         zone.invalidation_reason = reason
 
@@ -333,11 +323,12 @@ class GoldenBounceStrategy:
                 "cumulative_delta": round(z.cumulative_delta, 2),
                 "return_bars": z.calculate_return_bars(),
                 "return_delta": round(z.calculate_return_delta(), 2),
-                # ✅ Диагностика отскока
                 "red_candles_below_wall": z.red_candles_below_wall,
                 "bounce_confirmed_by_candles": z.bounce_confirmed_by_candles,
                 "corridor_entry_time": z.corridor_entry_time.isoformat() if z.corridor_entry_time else None,
                 "wall_touch_time": z.wall_touch_time.isoformat() if z.wall_touch_time else None,
+                # v3.14: сохраняем DAR фазы 1
+                "dar_at_phase1": round(getattr(z, 'dar_at_phase1', 0.0), 2),
             } for z in self.active_zones]
             with open(zones_file, "w", encoding="utf-8") as f: json.dump(zones_data, f, indent=2, ensure_ascii=False, default=str)
         except Exception as e: logger.error(f"Ошибка записи active_zones: {e}")
@@ -346,7 +337,6 @@ class GoldenBounceStrategy:
         if price <= 0 or ts_ms <= 0:
             return
         
-        # 1. Формируем 1-минутные свечи
         min_time_ms = (ts_ms // 60000) * 60000
         
         if not self._1min_candles or self._1min_candles[-1]["time"] < min_time_ms:
@@ -363,27 +353,22 @@ class GoldenBounceStrategy:
             last_1min["low"] = min(last_1min["low"], price)
             last_1min["close"] = price
         
-        # Ограничиваем буфер 1-минутных свечей (храним последние 10 минут)
         if len(self._1min_candles) > 10:
             self._1min_candles = self._1min_candles[-10:]
 
-        # 2. Проверяем, закрылась ли 5-минутная свеча
         current_5min_boundary = (ts_ms // 300000) * 300000
         
-        # Инициализация границы при первом запуске
         if self._last_5min_boundary == 0:
             self._last_5min_boundary = current_5min_boundary
             return
         
         if current_5min_boundary > self._last_5min_boundary:
-            # Собираем 1-минутные свечи, которые попали в завершившийся 5-минутный интервал
             start_time = self._last_5min_boundary
             end_time = current_5min_boundary
             
             candles_in_window = [c for c in self._1min_candles if start_time <= c["time"] < end_time]
             
             if candles_in_window:
-                # Агрегируем в одну полноценную 5-минутную свечу
                 agg_candle = {
                     "time": start_time,
                     "open": candles_in_window[0]["open"],
@@ -400,7 +385,6 @@ class GoldenBounceStrategy:
                     if zone.status != ZoneStatus.INVALIDATED:
                         zone.bar_history = self.bar_history
 
-                # ✅ Проверяем отскок по агрегированной 5-минутной свече
                 for zone in self.active_zones:
                     if zone.status == ZoneStatus.CONFIRMED:
                         if zone.check_departure(agg_candle, self._get_min_departure_atr_mult()):
@@ -414,22 +398,12 @@ class GoldenBounceStrategy:
 
     async def _on_trade_tape(self, trades: List[Dict]):
         try:
-            # ✅ Счётчик вызовов для диагностики
             if not hasattr(self, '_tap_call_count'):
                 self._tap_call_count = 0
             self._tap_call_count += 1
             
-            # Логируем первые 5 вызовов для диагностики
             if self._tap_call_count <= 5:
                 logger.info(f"📡 [{self.symbol}] _on_trade_tape вызван #{self._tap_call_count}")
-                logger.info(f"   Тип trades: {type(trades)}")
-                logger.debug(f"   Длина trades: {len(trades) if hasattr(trades, '__len__') else 'N/A'}")
-                logger.debug(f"   Активных зон: {len(self.active_zones)}")
-                
-                if len(trades) > 0 and self._tap_call_count <= 2:
-                    first_trade = trades[0] if isinstance(trades, list) else trades
-                    logger.debug(f"   Первый трейд: {first_trade}")
-                    logger.debug(f"   Ключи первого трейда: {list(first_trade.keys()) if isinstance(first_trade, dict) else 'N/A'}")
             
             now = datetime.now(timezone.utc)
             cutoff = now - timedelta(seconds=self.delta_window_sec)
@@ -479,7 +453,6 @@ class GoldenBounceStrategy:
                 net_15 = sum(d for ts, d in self.delta_buffer if ts >= cutoff_short)
                 zone.update_delta_metrics(net_60, net_15, gross_60)
             
-            # Статистика каждые 10 вызовов
             if self._tap_call_count % 10 == 0:
                 logger.info(f"📊 [{self.symbol}] Статистика _on_trade_tape: обработано={processed}, пропущено(ts)={skipped_ts}, пропущено(side)={skipped_side}")
                     
@@ -488,14 +461,9 @@ class GoldenBounceStrategy:
 
     async def _on_orderbook(self, snapshot: Dict[str, Any]):
         try:
-            # ✅ Bybit orderbook.200: первое сообщение type=snapshot (200 уровней),
-            # далее type=delta (только изменённые уровни). Дельту нужно МЕРДЖИТЬ,
-            # а не заменять весь стакан — иначе остаётся 1-2 уровня.
             msg_type = snapshot.get("type", "delta")
 
             if msg_type == "snapshot" or self._latest_ob_snapshot is None:
-                # Полный снапшот — сохраняем целиком (глубокая копия не нужна,
-                # т.к. дальше мы мутируем только свой словарь)
                 self._latest_ob_snapshot = {
                     "topic": snapshot.get("topic"),
                     "type": "snapshot",
@@ -509,7 +477,6 @@ class GoldenBounceStrategy:
                     }
                 }
             else:
-                # Дельта — обновляем уровни по цене
                 delta_data = snapshot.get("data", {})
                 book = self._latest_ob_snapshot.setdefault("data", {})
 
@@ -517,22 +484,19 @@ class GoldenBounceStrategy:
                     if side not in delta_data:
                         continue
 
-                    # Словарь цена -> объём (ключи строковые, как у Bybit)
                     levels_map = {str(p): str(v) for p, v in book.get(side, [])}
 
                     for price, vol in delta_data[side]:
                         p_key = str(price)
                         if float(vol) == 0.0:
-                            levels_map.pop(p_key, None)   # уровень удалён биржей
+                            levels_map.pop(p_key, None)
                         else:
-                            levels_map[p_key] = str(vol)  # уровень обновлён/добавлен
+                            levels_map[p_key] = str(vol)
 
-                    # Собираем обратно список и сортируем
                     updated = [[p, v] for p, v in levels_map.items()]
                     updated.sort(key=lambda x: float(x[0]), reverse=(side == "b"))
                     book[side] = updated
 
-                # Обновляем служебные поля
                 if "u" in delta_data:
                     book["u"] = delta_data["u"]
                 if "seq" in delta_data:
@@ -576,7 +540,6 @@ class GoldenBounceStrategy:
     async def _check_zones_departure(self, current_price: float, now: datetime):
         multipliers = self._get_session_multipliers()
         current_atr = self._get_current_atr()
-        k_retracement = multipliers.get("k_atr_retracement", 1.5)
 
         for zone in list(self.active_zones):
             if current_atr > 0 and zone.atr_at_creation > 0:
@@ -590,8 +553,6 @@ class GoldenBounceStrategy:
                 continue
 
             if zone.status == ZoneStatus.CONFIRMED:
-                # Отскок подтверждается свечами в _update_bar_history.
-                # Здесь только обновляем extreme_price для fallback-логики.
                 if zone.side == "ask":
                     if zone.extreme_price is None or current_price < zone.extreme_price:
                         zone.extreme_price = current_price
@@ -603,8 +564,6 @@ class GoldenBounceStrategy:
                 if zone.is_return_expired(now):
                     await self._invalidate_zone(zone, "RETURN_TIMEOUT")
                 else:
-                    # ✅ v3.8: Если ордер уже размещён — зона в режиме ожидания филла.
-                    # Не пересчитываем фазы, только следим за kill switch (дельта).
                     if zone.order_placed:
                         bounce_delta = abs(zone.delta_bounce_snapshot)
                         return_delta = abs(zone.cumulative_delta - zone.delta_bounce_snapshot)
@@ -613,10 +572,8 @@ class GoldenBounceStrategy:
                         if dar < 1.0:
                             logger.info(f"⛔ [{self.symbol}] DELTA_KILL: Zone {zone.id} DAR={dar:.2f} < 1.0, отменяем ордер")
                             await self._cancel_order_and_kill_zone(zone, "DELTA_KILL")
-                        # Во всех остальных случаях зона просто ждёт (филл или TTL)
                         continue
 
-                    # ✅ v3.7.2: единое объявление tick_size и hp
                     tick_size_map = {"SOLUSDT": 0.01, "BTCUSDT": 0.1, "ETHUSDT": 0.01,
                                      "LINKUSDT": 0.001, "BNBUSDT": 0.01, "AVAXUSDT": 0.001, "XRPUSDT": 0.0001}
                     tick_size = tick_size_map.get(self.symbol, 0.01)
@@ -625,7 +582,6 @@ class GoldenBounceStrategy:
                         zone.high_price = zone.price
                     hp: float = zone.high_price
 
-                    # ✅ v3.6: анти-спам
                     if zone.awaiting_corridor_exit:
                         phase1_width = max(current_atr * 0.5, tick_size * 10)
                         in_phase1 = (hp - phase1_width) <= current_price <= (hp + phase1_width)
@@ -639,7 +595,6 @@ class GoldenBounceStrategy:
                             zone.wall_touch_time = None
                             logger.info(f"🔄 [{self.symbol}] Zone {zone.id} вышла из коридора, продолжаем мониторинг")
 
-                    # ✅ v3.7: трейлинг extreme
                     if not zone.final_extreme_confirmed:
                         reversal_threshold = max(0.5 * zone.atr_at_creation, 2 * tick_size)
 
@@ -675,7 +630,6 @@ class GoldenBounceStrategy:
                             else:
                                 continue
 
-                    # ✅ ДВУХФАЗНАЯ ПРОВЕРКА ВОЗВРАТА
                     phase1_width = max(current_atr * 0.5, tick_size * 10)
                     in_phase1 = (hp - phase1_width) <= current_price <= (hp + phase1_width)
 
@@ -692,6 +646,9 @@ class GoldenBounceStrategy:
                             logger.info(f"⚠️ [{self.symbol}] Агрессивный возврат: DAR={dar:.2f} < 1.0, invalidate")
                             await self._invalidate_zone(zone, "AGGRESSIVE_RETURN")
                             continue
+
+                        # v3.14: фиксируем DAR фазы 1 в зоне
+                        zone.dar_at_phase1 = dar
 
                         zone.return_phase = 2
                         logger.info(f"✅ [{self.symbol}] Фаза 1 пройдена: DAR={dar:.2f}, переходим к Фазе 2")
@@ -737,7 +694,6 @@ class GoldenBounceStrategy:
 
                 passport_status = getattr(passport, "status", "CLOSED")
 
-                # ✅ v3.8: Ордер не исполнился — зона умирает (правило "один ордер на уровень")
                 if passport_status == "ORDER_CANCELLED":
                     cancel_source = getattr(passport, "cancel_source", "UNKNOWN")
                     if cancel_source == "SELF_TIMER":
@@ -753,7 +709,6 @@ class GoldenBounceStrategy:
                     self._log_autopsy("ZONE_CLOSED", {"zone_id": zone.id, "reason": reason, "trades": zone.trade_count})
                     continue
 
-                # Если сделка была (CLOSED/SL/TP/BE) — полноценный ре-арм
                 if self.rearm_enabled and zone.trade_count < self.max_trades_per_zone:
                     self._rearm_zone(zone, f"passport {getattr(passport, 'passport_id', '?')} closed ({passport_status})")
                 else:
@@ -818,17 +773,14 @@ class GoldenBounceStrategy:
         try:
             now = datetime.now(timezone.utc)
 
-            # Проверка cooldown
             if self._last_signal_attempt is not None and (now - self._last_signal_attempt).total_seconds() < self.signal_cooldown_sec:
                 self._log_autopsy("SIGNAL_REJECTED", {"zone_id": zone.id, "reason": "cooldown"})
                 return False
 
-            # Проверка активной позиции
             if self.monitor is not None and self.monitor.has_active_position(self.symbol):
                 self._log_autopsy("SIGNAL_REJECTED", {"zone_id": zone.id, "reason": "position_exists_on_exchange"})
                 return False
 
-            # ✅ v3.11: Фильтр минимального времени возврата (1 бар = защита от мусора)
             return_bars = zone.calculate_return_bars()
             if return_bars is not None and return_bars < self.min_return_bars:
                 self._log_autopsy("SIGNAL_REJECTED", {
@@ -837,10 +789,9 @@ class GoldenBounceStrategy:
                     "return_bars": return_bars,
                     "threshold": self.min_return_bars
                 })
-                logger.info(f"⏳ [{self.symbol}] RETURN_BARS FILTER: {return_bars} < {self.min_return_bars}, reject (возврат слишком быстрый)")
+                logger.info(f"⏳ [{self.symbol}] RETURN_BARS FILTER: {return_bars} < {self.min_return_bars}, reject")
                 return False
 
-            # ✅ ФИЛЬТР: bounce_to_return_ratio
             if getattr(self, 'return_filter_enabled', True):
                 ratio = zone.calculate_bounce_to_return_ratio()
                 if ratio is not None:
@@ -856,7 +807,6 @@ class GoldenBounceStrategy:
                     else:
                         logger.info(f"✅ [{self.symbol}] BOUNCE_RATIO FILTER PASSED: ratio={ratio:.2f}")
 
-            # Проверка лимита активных паспортов
             if self.monitor is not None and self.max_active_per_symbol > 0:
                 from execution.passport_manager import is_terminal
                 active = sum(1 for p in getattr(self.monitor, "active_passports", []) if getattr(p, "symbol", None) == self.symbol and not is_terminal(getattr(p, "status", "CLOSED")))
@@ -864,22 +814,18 @@ class GoldenBounceStrategy:
                     self._log_autopsy("SIGNAL_REJECTED", {"zone_id": zone.id, "reason": "soft_guard"})
                     return False
 
-            # Проверка стены
             wall_status = self._get_wall_status(zone)
             if wall_status in ("GONE", "CONSUMED"):
                 await self._invalidate_zone(zone, "WALL_GONE" if wall_status == "GONE" else "WALL_CONSUMED")
                 return False
 
-            # Проверка инструмента
             if not self._check_instrument_filter(zone):
                 return False
 
-            # Получение ATR
             current_atr = self._get_current_atr()
             if current_atr <= 0:
                 current_atr = 0.5
             
-            # === v3.10: Проверка объёма стены в долларах (вместо штук) ===
             instr_cfg = self.config.get("instruments", {}).get(self.symbol, {})
             min_wall_usd = instr_cfg.get("min_wall_value_usd", 1500)
             zone_volume_usd = zone.peak_volume * zone.price
@@ -893,10 +839,9 @@ class GoldenBounceStrategy:
                     "peak_volume_units": zone.peak_volume,
                     "price": zone.price
                 })
-                logger.info(f"⚠️ [{self.symbol}] ЗОНА ОТКЛОНЕНА: объём стены ${zone_volume_usd:.0f} < ${min_wall_usd:.0f} (слишком слабая)")
+                logger.info(f"⚠️ [{self.symbol}] ЗОНА ОТКЛОНЕНА: объём стены ${zone_volume_usd:.0f} < ${min_wall_usd:.0f}")
                 return False
 
-            # Расчёт дельты
             delta_bounce = abs(zone.delta_bounce_snapshot)
             delta_return = abs(zone.cumulative_delta - zone.delta_bounce_snapshot)
             
@@ -906,12 +851,10 @@ class GoldenBounceStrategy:
             
             min_absolute_delta = max(10.0, current_atr * 0.05)
             
-            # Фильтр weak_bounce_absolute
             if delta_bounce < min_absolute_delta and departure_atr_mult < 2.0:
                 self._log_autopsy("SIGNAL_REJECTED", {"zone_id": zone.id, "reason": "weak_bounce_absolute", "delta_bounce": delta_bounce, "departure_atr_mult": departure_atr_mult})
                 return False
 
-            # Фильтр weak_bounce_normalized
             delta_bounce_usd = delta_bounce * zone.price
             normalized_bounce = delta_bounce_usd / current_atr
             
@@ -919,50 +862,50 @@ class GoldenBounceStrategy:
                 self._log_autopsy("SIGNAL_REJECTED", {"zone_id": zone.id, "reason": "weak_bounce_normalized", "norm_delta": normalized_bounce})
                 return False
 
-            # === ОБНОВЛЁННЫЙ ФИЛЬТР 2: Агрессивный возврат (DAR) ===
+            # === v3.14: DAR с фиксацией фазы 1 ===
             dar_ratio = delta_bounce / max(delta_return, 1.0)
+            dar_at_phase1 = getattr(zone, 'dar_at_phase1', dar_ratio)
+            # Берём максимум: если DAR деградировал между фазой 1 и оценкой, используем значение фазы 1
+            effective_dar = max(dar_ratio, dar_at_phase1)
             
-            if dar_ratio < self.min_dar_ratio:
+            if effective_dar < self.min_dar_ratio:
                 self._log_autopsy("SIGNAL_REJECTED", {
                     "zone_id": zone.id, 
                     "reason": "aggressive_return_dar", 
-                    "dar_ratio": round(dar_ratio, 2), 
+                    "dar_ratio": round(dar_ratio, 2),
+                    "dar_at_phase1": round(dar_at_phase1, 2),
+                    "effective_dar": round(effective_dar, 2),
                     "delta_return": delta_return,
                     "threshold": self.min_dar_ratio
                 })
-                logger.info(f"⚠️ [{self.symbol}] ЗОНА ОТКЛОНЕНА: слабый DAR={dar_ratio:.2f} < {self.min_dar_ratio} (агрессивный возврат пробивает стену)")
+                logger.info(f"⚠️ [{self.symbol}] ЗОНА ОТКЛОНЕНА: слабый DAR (eval={dar_ratio:.2f}, phase1={dar_at_phase1:.2f}, effective={effective_dar:.2f}) < {self.min_dar_ratio}")
                 return False
                 
             if delta_return < 10.0:
                 logger.info(f"🎯 [{self.symbol}] Zone {zone.id} ИДЕАЛЬНЫЙ РЕТЕСТ: delta_return={delta_return:.1f}")
                 
-            logger.info(f"✅ [{self.symbol}] Zone {zone.id} ФИЛЬТР ДЕЛЬТЫ ПРОЙДЕН: bounce={delta_bounce:.1f}, return={delta_return:.1f}, DAR={dar_ratio:.2f}")
+            logger.info(f"✅ [{self.symbol}] Zone {zone.id} ФИЛЬТР ДЕЛЬТЫ ПРОЙДЕН: bounce={delta_bounce:.1f}, return={delta_return:.1f}, DAR={effective_dar:.2f} (phase1={dar_at_phase1:.2f})")
 
-            # Установка снапшота стакана
             if self._latest_ob_snapshot:
                 if hasattr(zone, 'set_orderbook_snapshot'):
                     zone.set_orderbook_snapshot(self._latest_ob_snapshot)
                 else:
                     logger.warning(f"⚠️ [{self.symbol}] Метод set_orderbook_snapshot не найден в GBZone")
             else:
-                logger.warning(f"⚠️ [{self.symbol}] Нет актуального снапшота стакана для зоны {zone.id}. Кластерный SL будет недоступен.")
+                logger.warning(f"⚠️ [{self.symbol}] Нет актуального снапшота стакана для зоны {zone.id}")
 
-            # Инициализация tick_size и offset
             tick_size_map = {"SOLUSDT": 0.01, "BTCUSDT": 0.1, "ETHUSDT": 0.01, "LINKUSDT": 0.001, "BNBUSDT": 0.01, "AVAXUSDT": 0.001, "XRPUSDT": 0.0001}
             tick_size = tick_size_map.get(self.symbol, 0.01)
             
             gb_cfg = self.config.get("trading", {}).get("strategies", {}).get("golden_bounce", {})
             risk_cfg = gb_cfg.get("risk_management", {})
             offset_ticks = risk_cfg.get("entry_offset_ticks", 0)
-            logger.info(f"[{self.symbol}] Entry offset: {offset_ticks} ticks, zone_price={zone.price}, limit_price будет рассчитан")
 
-            # Расчёт entry_price
             if zone.trade_side == "LONG":
                 entry_price = zone.price + (tick_size * offset_ticks)
             else:
                 entry_price = zone.price - (tick_size * offset_ticks)
 
-            # Конфигурация кластерного SL
             cluster_search_cfg = self.config.get("trading", {}).get("cluster_search", {})
             cluster_sl_cfg = self.config.get("trading", {}).get("cluster_sl", {})
             instr_cfg = self.config.get("instruments", {}).get(self.symbol, {})
@@ -974,12 +917,10 @@ class GoldenBounceStrategy:
                 "min_cluster_volume_usd": instr_cfg.get("min_cluster_volume_usd", 20000),
             }
 
-            # Поиск кластера
             cluster_boundary_price = zone.find_cluster_boundary(tick_size, cluster_cfg)
             
             zone.bar_history = self.bar_history
             
-            # Расчёт SL/TP
             levels = zone.calculate_sl_tp(
                 entry_price, 
                 self.sl_buffer_pct, 
@@ -1002,7 +943,6 @@ class GoldenBounceStrategy:
                 zone.last_rejection_reason = None
                 return False
 
-            # Проверка дистанции SL
             max_distance_atr_mult = cluster_sl_cfg.get("max_distance_atr_mult", 3.0)
             max_distance_pct = cluster_sl_cfg.get("max_cluster_distance_pct", 0.02)
 
@@ -1013,16 +953,14 @@ class GoldenBounceStrategy:
 
             logger.info(f"📏 [{self.symbol}] SL distance: {sl_dist:.4f} "
                         f"({final_sl_dist_atr:.1f} ATR, {final_sl_dist_pct:.2%}), "
-                        f"source={sl_source}, "
-                        f"caps: ATR≤{max_distance_atr_mult}, pct≤{max_distance_pct}")
+                        f"source={sl_source}")
 
             sl_too_far = (final_sl_dist_atr > max_distance_atr_mult or 
                         final_sl_dist_pct > max_distance_pct)
 
             if sl_too_far:
                 if sl_source == "cluster":
-                    logger.info(f"⚠️ [{self.symbol}] Cluster SL too far ({final_sl_dist_atr:.1f} ATR, "
-                                f"{final_sl_dist_pct:.2%}), trying swing fallback")
+                    logger.info(f"⚠️ [{self.symbol}] Cluster SL too far, trying swing fallback")
                     
                     levels = zone.calculate_sl_tp(
                         entry_price, 
@@ -1040,9 +978,6 @@ class GoldenBounceStrategy:
                         self._log_autopsy("SIGNAL_REJECTED", {
                             "zone_id": zone.id,
                             "reason": "sl_too_far_both",
-                            "sl_source": "cluster→swing",
-                            "cluster_dist_atr": round(final_sl_dist_atr, 2),
-                            "cluster_dist_pct": round(final_sl_dist_pct, 4),
                         })
                         return False
                     
@@ -1051,16 +986,10 @@ class GoldenBounceStrategy:
                     final_sl_dist_atr = sl_dist / current_atr if current_atr > 0 else 0
                     final_sl_dist_pct = sl_dist / entry_price if entry_price > 0 else 0
                     
-                    logger.info(f"🔄 [{self.symbol}] Swing fallback: {sl_dist:.4f} "
-                                f"({final_sl_dist_atr:.1f} ATR, {final_sl_dist_pct:.2%})")
-                    
                     if final_sl_dist_atr > max_distance_atr_mult or final_sl_dist_pct > max_distance_pct:
                         self._log_autopsy("SIGNAL_REJECTED", {
                             "zone_id": zone.id,
                             "reason": "sl_too_far_both",
-                            "sl_source": "swing",
-                            "final_sl_dist_atr": round(final_sl_dist_atr, 2),
-                            "final_sl_dist_pct": round(final_sl_dist_pct, 4),
                         })
                         return
                 else:
@@ -1068,12 +997,9 @@ class GoldenBounceStrategy:
                         "zone_id": zone.id,
                         "reason": "sl_too_far",
                         "sl_source": sl_source,
-                        "final_sl_dist_atr": round(final_sl_dist_atr, 2),
-                        "final_sl_dist_pct": round(final_sl_dist_pct, 4),
                     })
                     return False
 
-            # Финальная проверка R:R
             sl_dist = abs(levels["entry"] - levels["sl"])
             tp1_dist = abs(levels["tp1"] - levels["entry"])
             tp2_dist = abs(levels["tp2"] - levels["entry"])
@@ -1082,7 +1008,6 @@ class GoldenBounceStrategy:
                 self._log_autopsy("SIGNAL_REJECTED", {"zone_id": zone.id, "reason": "zero_sl_distance"})
                 return False
 
-            # === НОВЫЙ ФИЛЬТР: Минимальное расстояние до SL в ATR ===
             final_sl_dist_atr = sl_dist / current_atr if current_atr > 0 else 0
             if final_sl_dist_atr < self.min_sl_distance_atr_mult:
                 self._log_autopsy("SIGNAL_REJECTED", {
@@ -1091,10 +1016,9 @@ class GoldenBounceStrategy:
                     "sl_dist_atr": round(final_sl_dist_atr, 3),
                     "threshold": self.min_sl_distance_atr_mult
                 })
-                logger.info(f"⚠️ [{self.symbol}] ЗОНА ОТКЛОНЕНА: SL слишком близко к входу (ATR={final_sl_dist_atr:.3f} < {self.min_sl_distance_atr_mult})")
+                logger.info(f"⚠️ [{self.symbol}] ЗОНА ОТКЛОНЕНА: SL слишком близко (ATR={final_sl_dist_atr:.3f})")
                 return False
 
-            # === v3.12: Минимальное расстояние до SL в тиках (защита от шума) ===
             sl_dist_ticks = sl_dist / tick_size
             if sl_dist_ticks < self.min_sl_distance_ticks:
                 self._log_autopsy("SIGNAL_REJECTED", {
@@ -1103,10 +1027,9 @@ class GoldenBounceStrategy:
                     "sl_dist_ticks": round(sl_dist_ticks, 1),
                     "threshold": self.min_sl_distance_ticks
                 })
-                logger.info(f"⚠️ [{self.symbol}] ЗОНА ОТКЛОНЕНА: SL слишком близко ({sl_dist_ticks:.1f} тиков < {self.min_sl_distance_ticks})")
+                logger.info(f"⚠️ [{self.symbol}] ЗОНА ОТКЛОНЕНА: SL слишком близко ({sl_dist_ticks:.1f} тиков)")
                 return False
             
-            # === v3.12: Минимальное расстояние до TP1 в тиках (защита от комиссий) ===
             tp1_dist_ticks = tp1_dist / tick_size
             if tp1_dist_ticks < self.min_tp1_distance_ticks:
                 self._log_autopsy("SIGNAL_REJECTED", {
@@ -1115,16 +1038,14 @@ class GoldenBounceStrategy:
                     "tp1_dist_ticks": round(tp1_dist_ticks, 1),
                     "threshold": self.min_tp1_distance_ticks
                 })
-                logger.info(f"⚠️ [{self.symbol}] ЗОНА ОТКЛОНЕНА: TP1 слишком близко ({tp1_dist_ticks:.1f} тиков < {self.min_tp1_distance_ticks})")
+                logger.info(f"⚠️ [{self.symbol}] ЗОНА ОТКЛОНЕНА: TP1 слишком близко ({tp1_dist_ticks:.1f} тиков)")
                 return False
 
-            # Проверка TP2 R:R
             rr_ratio = tp2_dist / sl_dist
             if rr_ratio < self.min_rr_ratio:
                 self._log_autopsy("SIGNAL_REJECTED", {"zone_id": zone.id, "reason": "poor_RR_ratio", "rr_ratio": round(rr_ratio, 3)})
                 return False
 
-            # ✅ НОВОЕ: Проверка TP1 R:R
             rr_tp1 = tp1_dist / sl_dist
             if rr_tp1 < 1.0:
                 self._log_autopsy("SIGNAL_REJECTED", {"zone_id": zone.id, "reason": "rr_tp1_too_low", "rr_tp1": round(rr_tp1, 3)})
@@ -1151,7 +1072,6 @@ class GoldenBounceStrategy:
             max_notional_usd = self.config.get("trading", {}).get("risk", {}).get("max_notional_usd", 50000.0)
             min_notional_usd = self.config.get("trading", {}).get("risk", {}).get("min_notional_usd", 100.0)
 
-            # ✅ Типизированные переменные — чистит 5 ошибок Pylance
             entry_price: float = float(levels["entry"])
             sl_price: float = float(levels["sl"])
             tp1_price: float = float(levels["tp1"])
@@ -1200,7 +1120,7 @@ class GoldenBounceStrategy:
                 be_offset = min_be_offset
 
             be_price = entry_price + be_offset if zone.trade_side == "LONG" else entry_price - be_offset
-            logger.info(f"🛡️ [{self.symbol}] early_BE: {be_price:.4f} (offset={be_offset:.4f}, {early_be_fraction*100:.0f}% to TP1)")
+            logger.info(f"🛡️ [{self.symbol}] early_BE: {be_price:.4f} (offset={be_offset:.4f})")
 
             rr_tp1 = abs(tp1_price - entry_price) / sl_dist if sl_dist > 0 else 0.0
             rr_tp2 = abs(tp2_price - entry_price) / sl_dist if sl_dist > 0 else 0.0
@@ -1226,7 +1146,6 @@ class GoldenBounceStrategy:
             gb_cfg = self.config.get("trading", {}).get("strategies", {}).get("golden_bounce", {})
             risk_cfg = gb_cfg.get("risk_management", {})
             offset_ticks = risk_cfg.get("entry_offset_ticks", 0)
-            logger.info(f"[{self.symbol}] Entry offset: {offset_ticks} ticks, zone_price={zone.price}, limit_price будет рассчитан")
 
             limit_price = zone.price + (tick_size * offset_ticks) if zone.trade_side == "LONG" else zone.price - (tick_size * offset_ticks)
             limit_price = round(limit_price / tick_size) * tick_size
@@ -1242,28 +1161,23 @@ class GoldenBounceStrategy:
                 "return_bars": zone.calculate_return_bars(), "return_delta": round(zone.calculate_return_delta(), 2),
                 "swing_sl_enabled": self.swing_sl_cfg.get("enabled", False),
                 "sl_source": levels.get("sl_source", "unknown"),
-                "cluster_sl_shadow": levels.get("cluster_sl_shadow"),
                 "cluster_boundary_price": levels.get("cluster_boundary_price"),
-                "opposite_cluster_found": levels.get("opposite_cluster_found", False),
-                "opposite_cluster_price": levels.get("opposite_cluster_price"),
-                "tp2_shifted": levels.get("tp2_shifted", False),
                 "rr_tp1": round(rr_tp1, 2),
                 "rr_tp2": round(rr_tp2, 2),
                 "zone_price": zone.price,
                 "zone_side": zone.side,
                 "zone_volume": zone.peak_volume,
                 "zone_atr": zone.atr_at_creation,
-                "zone_created_at": zone.created_at.isoformat() if zone.created_at else None,
             }
             self._log_autopsy("SIGNAL_GENERATED", autopsy_record)
 
             await self.bus.publish("EXEC:NEW_TRADE", passport)
-            logger.info(f"📋 [{self.symbol}] Passport registered in PositionMonitor (EXEC:NEW_TRADE)")
+            logger.info(f"📋 [{self.symbol}] Passport registered in PositionMonitor")
 
             if self.om:
                 try:
                     await self.om.place_entry_order(passport, limit_price=str(limit_price), timeout_seconds=int(self.entry_order_ttl_sec), zone_id=zone.id)
-                    zone.order_placed = True  # ✅ v3.8: ордер размещён, зона переходит в режим ожидания филла
+                    zone.order_placed = True
                     logger.info(f"✅ [{self.symbol}] Passport handed over to OrderManager successfully.")
                     self._pending_entries[zone.id] = passport
                 except Exception as om_error:
@@ -1291,7 +1205,7 @@ class GoldenBounceStrategy:
             base_wall_usd = instr_cfg.get("min_wall_value_usd", 50000) if instr_cfg else 50000
             session_mult = self._get_session_multipliers()
             k_wall = session_mult.get("k_wall", 2.0)
-            min_wall_usd = base_wall_usd / k_wall  # ✅ Сессионная подстройка
+            min_wall_usd = base_wall_usd / k_wall
             
             peak_vol = float(event.get("peak_volume", 0))
             wall_value_usd = price_f * peak_vol
@@ -1320,8 +1234,8 @@ class GoldenBounceStrategy:
             self._zone_creations.append(now)
             self._zone_creations = [t for t in self._zone_creations if (now - t).total_seconds() < 3600]
             
-            logger.info(f"✅ [{symbol}] ZONE CREATED: {zone.id} ({zone.trade_side}) @ {price} | Peak Vol: {zone.peak_volume:.0f} | ATR: {atr:.3f} | Bars: {len(self.bar_history)}")
-            self._log_autopsy("ZONE_CREATED", {"zone_id": zone.id, "price": price_f, "volume": zone.peak_volume, "side": zone.trade_side, "atr": atr, "bars_available": len(self.bar_history)})
+            logger.info(f"✅ [{symbol}] ZONE CREATED: {zone.id} ({zone.trade_side}) @ {price} | Peak Vol: {zone.peak_volume:.0f} | ATR: {atr:.3f}")
+            self._log_autopsy("ZONE_CREATED", {"zone_id": zone.id, "price": price_f, "volume": zone.peak_volume, "side": zone.trade_side, "atr": atr})
             self._save_active_zones()
 
         elif evt_type == "WALL_PARTIALLY_FILLED":

@@ -4,6 +4,7 @@ GB Zone — торговая зона стратегии Golden Bounce2132.
 v3.4 (Шаг 1-7): снапшот стакана, кластерный SL, встречный кластер, телеметрия autopsy.
 v3.5: bounce_to_return_ratio filter с логированием.
 v3.6: awaiting_corridor_exit (анти-спам), from_dict (восстановление), reset_for_rearm().
+v3.14: dar_at_phase1 — фиксация DAR при входе в фазу 1.
 """
 
 import math
@@ -58,7 +59,7 @@ class GBZone:
     wall_touch_time: Optional[datetime] = None
     corridor_entry_time: Optional[datetime] = None
     return_phase: int = 1
-    trade_count: int = 0  # сколько сигналов уже дал этот уровень (для ре-арма)
+    trade_count: int = 0
 
     red_candles_below_wall: int = 0
     last_low_below_wall: float = 0.0
@@ -77,14 +78,15 @@ class GBZone:
     orderbook_snapshot: Optional[Dict[str, Any]] = None
     last_rejection_reason: Optional[str] = None
 
-    awaiting_corridor_exit: bool = False  # v3.6: анти-спам после отклонения
+    awaiting_corridor_exit: bool = False
     
-    # v3.7: трейлинг extreme в фазе DEPARTED
     final_extreme_confirmed: bool = False
     final_extreme_price: Optional[float] = None
     
-    # v3.8: флаг размещения ордера (зона ждёт филла, не пересчитывает фазы)
     order_placed: bool = False
+
+    # v3.14: DAR зафиксированный при входе в фазу 1
+    dar_at_phase1: float = 0.0
 
     @property
     def trade_side(self) -> str:
@@ -235,74 +237,52 @@ class GBZone:
 
         return False
 
-    # 🔴 FIX #1: Баг якоря — считаем возврат от departure_confirmed_at до corridor_entry_time
     def calculate_return_bars(self) -> Optional[int]:
-        """
-        Сколько 5-минутных свечей прошло от подтверждения ухода (DEPARTED) до касания стены.
-        Раньше считалось от created_at — это был баг якоря (давал 9 баров при реальном возврате за 20 сек).
-        """
         if self.departure_confirmed_at is None or self.corridor_entry_time is None:
             return None
 
         seconds = (self.corridor_entry_time - self.departure_confirmed_at).total_seconds()
         if seconds < 0:
-            logger.warning(f"⚠️ [{self.symbol}] Zone {self.id}: отрицательное время возврата {seconds:.0f}с, "
-                          f"departure={self.departure_confirmed_at}, corridor={self.corridor_entry_time}")
+            logger.warning(f"⚠️ [{self.symbol}] Zone {self.id}: отрицательное время возврата {seconds:.0f}с")
             return None
-        return max(1, int(seconds / 300))  # минимум 1 бар
+        return max(1, int(seconds / 300))
 
     def calculate_bounce_to_return_ratio(self) -> Optional[float]:
-        """
-        Отношение скорости отскока к скорости возврата.
-        ratio > 1.0 = хороший setup (отскок сильнее возврата)
-        ratio < 1.0 = плохой setup (возврат сильнее отскока)
-        ratio = 0.0 = мгновенный возврат → отсечь
-        """
         if self.departure_confirmed_at is None:
-            logger.debug(f"🔍 [{self.symbol}] Zone {self.id}: departure_confirmed_at=None → ratio=None")
             return None
 
         if self.extreme_price is None:
-            logger.debug(f"🔍 [{self.symbol}] Zone {self.id}: extreme_price=None → ratio=None")
             return None
 
         if self.created_at is None:
-            logger.debug(f"🔍 [{self.symbol}] Zone {self.id}: created_at=None → ratio=None")
             return None
 
         bounce_distance = abs(self.extreme_price - self.price)
         if bounce_distance == 0:
-            logger.debug(f"🔍 [{self.symbol}] Zone {self.id}: bounce_distance=0 → ratio=None")
             return None
 
         bounce_seconds = (self.departure_confirmed_at - self.created_at).total_seconds()
         if bounce_seconds <= 0:
-            logger.warning(f"⚠️ [{self.symbol}] Zone {self.id}: bounce_seconds={bounce_seconds:.0f} ≤ 0 → ratio=None")
             return None
 
         bounce_bars = bounce_seconds / 300.0
         if bounce_bars == 0:
-            logger.debug(f"🔍 [{self.symbol}] Zone {self.id}: bounce_bars=0 → ratio=None")
             return None
 
         return_bars = self.calculate_return_bars()
         if return_bars is None:
-            logger.debug(f"🔍 [{self.symbol}] Zone {self.id}: return_bars=None → ratio=None")
             return None
 
         if return_bars == 0:
-            logger.info(f"🎯 [{self.symbol}] Zone {self.id}: return_bars=0 → ratio=0.0 (мгновенный возврат)")
             return 0.0
 
         if return_bars < 0:
-            logger.warning(f"⚠️ [{self.symbol}] Zone {self.id}: return_bars={return_bars} < 0 → ratio=None")
             return None
 
         bounce_velocity = bounce_distance / bounce_bars / self.atr_at_creation
         return_velocity = bounce_distance / return_bars / self.atr_at_creation
 
         if return_velocity == 0:
-            logger.debug(f"🔍 [{self.symbol}] Zone {self.id}: return_velocity=0 → ratio=None")
             return None
 
         ratio = bounce_velocity / return_velocity
@@ -344,9 +324,7 @@ class GBZone:
     def set_orderbook_snapshot(self, snapshot: Dict[str, Any]):
         self.orderbook_snapshot = snapshot
 
-    # 🔴 v3.6: метод для ре-арма — сбрасывает зону в начальное состояние
     def reset_for_rearm(self):
-        """Возвращает зону в CONFIRMED после закрытия паспорта."""
         self.status = ZoneStatus.CONFIRMED
         self.return_phase = 1
         self.red_candles_below_wall = 0
@@ -362,10 +340,10 @@ class GBZone:
         self.orderbook_snapshot = None
         self.last_rejection_reason = None
         self.awaiting_corridor_exit = False
-        # v3.7: сброс трейлинга extreme
         self.final_extreme_confirmed = False
         self.final_extreme_price = None
-        self.order_placed = False  # v3.8: сброс флага ордера
+        self.order_placed = False
+        self.dar_at_phase1 = 0.0  # v3.14: сброс DAR фазы 1
 
     def find_cluster_boundary(self, tick_size: float, cfg: Optional[dict] = None,
                               start_price: Optional[float] = None,
@@ -824,7 +802,6 @@ class GBZone:
         }
 
     def to_dict(self) -> dict:
-        """Полная сериализация зоны для сохранения в файл."""
         return {
             "id": self.id,
             "symbol": self.symbol,
@@ -865,13 +842,12 @@ class GBZone:
             "awaiting_corridor_exit": self.awaiting_corridor_exit,
             "final_extreme_confirmed": self.final_extreme_confirmed,
             "final_extreme_price": self.final_extreme_price,
-            "order_placed": self.order_placed,  # v3.8
+            "order_placed": self.order_placed,
+            "dar_at_phase1": round(self.dar_at_phase1, 2),  # v3.14
         }
 
     @classmethod
     def from_dict(cls, data: dict) -> "GBZone":
-        """Восстановление зоны из словаря (после рестарта платформы)."""
-        # Парсинг datetime
         def parse_dt(val):
             if val is None:
                 return None
@@ -882,7 +858,6 @@ class GBZone:
             except (ValueError, TypeError):
                 return None
 
-        # Парсинг ZoneStatus
         status_val = data.get("status", "CONFIRMED")
         try:
             status = ZoneStatus(status_val)
@@ -932,6 +907,7 @@ class GBZone:
             awaiting_corridor_exit=data.get("awaiting_corridor_exit", False),
             final_extreme_confirmed=data.get("final_extreme_confirmed", False),
             final_extreme_price=data.get("final_extreme_price"),
-            order_placed=data.get("order_placed", False),  # v3.8
+            order_placed=data.get("order_placed", False),
+            dar_at_phase1=data.get("dar_at_phase1", 0.0),  # v3.14
         )
         return zone
