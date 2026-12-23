@@ -2,6 +2,7 @@
 Reconciliation Engine V2 — источник истины «биржа <-> паспорт».
 Независимый от UDS канал правды через REST. Убивает фантомные беззащитные сделки.
 ✅ Fail-Safe: Защита молодых ордеров, принудительное закрытие, ДЕДУПЛИКАЦИЯ фантомов и ЗАЩИТА ОТ ГОНОК.
+V3.13: Синхронизация P&L паспорта с биржей через find_closed_pnl_for_passport.
 """
 import asyncio
 import logging
@@ -153,7 +154,7 @@ class ReconciliationEngine:
                 
                 if not protective_alive:
                     if passport.filled_qty == 0:
-                        logger.warning(f"️ [RECON] Рассинхрон: биржа имеет позицию {exchange_size}, а паспорт ждет входа. Синхронизация.")
+                        logger.warning(f"⚠️ [RECON] Рассинхрон: биржа имеет позицию {exchange_size}, а паспорт ждет входа. Синхронизация.")
                         passport.filled_qty = exchange_size
                         passport.position_size = exchange_size
                         
@@ -202,7 +203,7 @@ class ReconciliationEngine:
             for key in list(self._phantom_cycles.keys()):
                 if key.startswith(f"{self.symbol}_"):
                     self._phantom_cycles.pop(key, None)
-                    logger.debug(f"️ [RECON] Счётчик фантома {key} сброшен (позиция исчезла)")
+                    logger.debug(f"⚠️ [RECON] Счётчик фантома {key} сброшен (позиция исчезла)")
         
         # ✅ Сброс счетчиков фантомов, если для этого символа появился активный паспорт
         for key in list(self._phantom_cycles.keys()):
@@ -210,49 +211,90 @@ class ReconciliationEngine:
                 if any(self.get_manager(p).is_active() and p.symbol == self.symbol for p in active.values()):
                     self._phantom_cycles.pop(key, None)
 
+    # ============================================================
+    # v3.13: Синхронизация P&L паспорта с биржей
+    # ============================================================
+    async def _sync_pnl_from_exchange(self, passport: TradePassport, mgr) -> bool:
+        """
+        Тянет фактический P&L и комиссию с биржи через find_closed_pnl_for_passport.
+        Вызывает passport.sync_exchange_pnl() для записи данных.
+        
+        Возвращает True если синхронизация успешна, False иначе.
+        """
+        if passport.pnl_source == "exchange":
+            logger.debug(f"⏭️ [{passport.passport_id}] P&L уже синхронизирован с биржей, пропускаем.")
+            return True
+        
+        try:
+            result = await self.rest.find_closed_pnl_for_passport(passport)
+            
+            if result is None:
+                logger.warning(f"⚠️ [{passport.passport_id}] Не найдено записей closed-pnl на бирже. Оставляем расчётный P&L.")
+                return False
+            
+            exchange_pnl = result["pnl"]
+            exchange_commission = result["commission"]
+            
+            # Записываем в паспорт через метод sync_exchange_pnl
+            passport.sync_exchange_pnl(exchange_pnl, exchange_commission)
+            
+            mgr.log_recon("PnL_SYNCED", f"Биржевой P&L={exchange_pnl:.4f}, комиссия={exchange_commission:.4f} ({result['records_count']} записей)")
+            logger.info(f"📊 [{passport.passport_id}] P&L синхронизирован с биржей: {exchange_pnl:.4f} USDT")
+            
+            return True
+            
+        except Exception as e:
+            logger.error(f"❌ [{passport.passport_id}] Ошибка синхронизации P&L: {e}")
+            return False
+
     async def _finalize_from_history(self, passport, mgr, reason: str):
         # ✅ ЗАЩИТА ОТ ПОВТОРНОЙ ФИНАЛИЗАЦИИ И МУСОРНОГО PNL
         if getattr(passport, 'exit_reason', '') and passport.exit_reason != "":
             logger.debug(f"⏭️ [{passport.passport_id}] Уже финализирован (reason={passport.exit_reason}), пропускаем.")
             return
             
-        try:
-            history = await self.rest.get_closed_pnl_history(self.category, self.symbol, limit=10)
-        except Exception as e:
-            logger.error(f"🛰️ [RECON] История PnL недоступна: {e}")
-            history = []
+        # ✅ v3.13: Сначала пытаемся синхронизировать P&L с биржей
+        pnl_synced = await self._sync_pnl_from_exchange(passport, mgr)
+        
+        if not pnl_synced:
+            # Фолбэк на старый метод поиска по истории
+            logger.info(f"⚠️ [{passport.passport_id}] Биржевой P&L не найден, используем фолбэк по истории.")
+            try:
+                history = await self.rest.get_closed_pnl_history(self.category, self.symbol, limit=10)
+            except Exception as e:
+                logger.error(f"🛰️ [RECON] История PnL недоступна: {e}")
+                history = []
 
-        # ✅ ИЩЕМ ТОЛЬКО РЕЛЕВАНТНУЮ ЗАПИСЬ ПО ЦЕНЕ ВХОДА
-        last = None
-        for rec in history:
-            rec_entry = float(rec.get("avgEntryPrice", 0))
-            if abs(rec_entry - passport.entry_price) / max(passport.entry_price, 1e-9) < 0.001:
-                last = rec
-                break
+            # Ищем релевантную запись по цене входа
+            last = None
+            for rec in history:
+                rec_entry = float(rec.get("avgEntryPrice", 0))
+                if abs(rec_entry - passport.entry_price) / max(passport.entry_price, 1e-9) < 0.001:
+                    last = rec
+                    break
+                    
+            if not last and history:
+                last = next((rec for rec in history if rec.get("symbol") == self.symbol), None)
+
+            if last:
+                cum_fee = float(last.get("cumFee", 0))
+                closed_pnl = float(last.get("closedPnl", 0))
+                avg_price = float(last.get("avgEntryPrice", passport.entry_price)) or passport.entry_price
                 
-        if not last and history:
-             last = next((rec for rec in history if rec.get("symbol") == self.symbol), None)
-
-        if last:
-            cum_fee = float(last.get("cumFee", 0))
-            closed_pnl = float(last.get("closedPnl", 0))
-            avg_price = float(last.get("avgEntryPrice", passport.entry_price)) or passport.entry_price
-            
-            passport.commission = max(passport.commission, abs(cum_fee))
-            if passport.tp1_pnl == 0 and passport.tp2_pnl == 0 and passport.sl_pnl == 0:
-                passport.realized_pnl = closed_pnl - passport.commission
-                passport.gross_pnl = closed_pnl
+                passport.commission = max(passport.commission, abs(cum_fee))
+                if passport.tp1_pnl == 0 and passport.tp2_pnl == 0 and passport.sl_pnl == 0:
+                    passport.realized_pnl = closed_pnl - passport.commission
+                    passport.gross_pnl = closed_pnl
+                else:
+                    passport.realized_pnl = passport.gross_pnl - passport.commission
+                    
+                passport.exit_price = avg_price
+                mgr.log_recon("FINALIZED", f"Паспорт финализирован по истории. closedPnl={closed_pnl}")
             else:
-                passport.realized_pnl = passport.gross_pnl - passport.commission
-                
-            passport.exit_price = avg_price
-            if not passport.exit_reason:
-                passport.exit_reason = "RECON_FLAT"
-            mgr.log_recon("FINALIZED", f"Паспорт финализирован по истории. closedPnl={closed_pnl}")
-        else:
-            mgr.log_recon("FINALIZED", "Позиция исчезла, история пуста → закрытие без PnL-реконструкции")
-            if not passport.exit_reason:
-                passport.exit_reason = "RECON_FLAT"
+                mgr.log_recon("FINALIZED", "Позиция исчезла, история пуста → закрытие без PnL-реконструкции")
+
+        if not passport.exit_reason:
+            passport.exit_reason = "RECON_FLAT"
 
         mgr.force_close(reason=f"RECON_FINALIZED_NO_POSITION_{reason}")
         self.storage.save(passport)

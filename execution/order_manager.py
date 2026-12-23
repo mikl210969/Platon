@@ -3,6 +3,7 @@
 Универсальное округление и ФОРМАТИРОВАНИЕ количества (Qty) до шага биржи.
 ВОЛНА 1: hard-guard (ордера + позиция, fail-closed).
 ВОЛНА 1.5: жизнь ордера = жизнь зоны; отмена с тремя состояниями гонки.
+V3.13: сохраняем entry_order_id в паспорт для связи с биржевым P&L.
 """
 import logging
 import math
@@ -34,6 +35,7 @@ class OrderManager:
             "BTCUSDT": 0.001,
             "BNBUSDT": 0.01,
             "AVAXUSDT": 0.1,
+            "XRPUSDT": 0.1,
         }
         min_step = MIN_QTY_STEPS.get(symbol, 0.001)
         rounded = math.floor(qty / min_step) * min_step
@@ -50,6 +52,7 @@ class OrderManager:
             "BTCUSDT": 0.001,
             "BNBUSDT": 0.01,
             "AVAXUSDT": 0.1,
+            "XRPUSDT": 0.1,
         }
         min_step = MIN_QTY_STEPS.get(symbol, 0.001)
         decimals = len(str(min_step).split('.')[-1]) if '.' in str(min_step) else 0
@@ -190,6 +193,9 @@ class OrderManager:
 
             order_id = result.get("orderId")
             if order_id:
+                # v3.13: сохраняем entry_order_id в паспорт для связи с биржевым P&L
+                passport.entry_order_id = order_id
+                
                 # В паспорт записываем оригинальную целевую цену, но факт исполнения проверит UDS
                 passport.add_order_record(order_id, "LIMIT_ENTRY", "New", float(limit_price),
                                           safe_qty, client_order_id=order_link_id)
@@ -397,7 +403,7 @@ class OrderManager:
             new_sl_id = res.get("orderId")
             if new_sl_id:
                 passport.add_order_record(new_sl_id, "STOP_SL_BE", "New", float(new_sl_price), float(safe_remaining_qty))
-                passport.add_event("SUCCESS: SL_MOVED_TO_BE", f"Новый SL выставлен по {new_sl_price} на {safe_remaining_qty}")
+                passport.add_event("SUCCESS: SL_MOVED_TO_BE", f"Новый SL выставлен по {new_sl_price} на остаток {safe_remaining_qty}")
                 logger.info(f"✅ [{passport.passport_id}] SL перенесен в BE ({new_sl_price}) на остаток {safe_remaining_qty}.")
                 return True
             else:

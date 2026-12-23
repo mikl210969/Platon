@@ -4,6 +4,7 @@
 исполнение → риск → LIVE (онлайн-табло) → результат → история → время.
 Порядок полей = порядок ключей в JSON.
 V3.1: добавлена секция live (MAE/MFE, unrealized PnL, расстояния).
+V3.13: добавлены поля биржевого P&L (realized_pnl_exchange, realized_commission_exchange, pnl_source, entry_order_id)
 """
 import uuid
 from dataclasses import dataclass, field, asdict
@@ -101,6 +102,7 @@ class TradePassport:
     filled_qty: float = 0.0
     fill_price: float = 0.0
     exchange_verified: bool = False
+    entry_order_id: Optional[str] = None  # v3.13: ID ордера на бирже для связи с closed-pnl
 
     # === 5. Риск ===
     target_risk_usdt: float = 30.0
@@ -121,6 +123,10 @@ class TradePassport:
     tp1_pnl: float = 0.0
     tp2_pnl: float = 0.0
     sl_pnl: float = 0.0
+    # v3.13: Биржевой P&L (источник истины)
+    realized_pnl_exchange: Optional[float] = None
+    realized_commission_exchange: Optional[float] = None
+    pnl_source: str = "calculated"  # "calculated" или "exchange"
 
     # === 8. История ===
     orders: List[Dict[str, Any]] = field(default_factory=list)
@@ -201,6 +207,17 @@ class TradePassport:
         key = {"tp1": "tp1_hit", "tp2": "tp2_hit", "sl": "sl_hit", "be": "be_activated"}.get(level)
         if key:
             self.live[key] = True
+
+    # === v3.13: Синхронизация P&L с биржей ===
+    def sync_exchange_pnl(self, exchange_pnl: float, exchange_commission: float):
+        """Записывает фактический P&L и комиссию с биржи."""
+        self.realized_pnl_exchange = round(exchange_pnl, 4)
+        self.realized_commission_exchange = round(exchange_commission, 4)
+        self.pnl_source = "exchange"
+        # Обновляем основные поля для совместимости
+        self.realized_pnl = round(exchange_pnl, 4)
+        self.commission = round(exchange_commission, 4)
+        self.updated_at = datetime.now(timezone.utc)
 
     # === Сериализация ===
     def to_dict(self) -> dict:

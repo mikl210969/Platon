@@ -1,6 +1,7 @@
 """
 Bybit REST Client.
 Отвечает за приватные запросы: баланс, ордера, позиции.
+V3.13: добавлен метод find_closed_pnl_for_passport для синхронизации P&L с биржей.
 """
 
 import time
@@ -8,7 +9,7 @@ import hmac
 import hashlib
 import json
 import aiohttp
-from typing import Optional, Any, Dict
+from typing import Optional, Any, Dict, List
 from urllib.parse import urlencode
 
 class BybitRestClient:
@@ -115,7 +116,7 @@ class BybitRestClient:
                           order_type="Limit", time_in_force="GTC",
                           stop_loss=None, take_profit=None,
                           trigger_price=None, trigger_direction=None,
-                          reduce_only=None, extra_params=None) -> Dict:   # ✅ +extra_params
+                          reduce_only=None, extra_params=None) -> Dict:
         params = {
             "category": category, "symbol": symbol, "side": side,
             "orderType": order_type, "qty": qty, "price": price, "timeInForce": time_in_force
@@ -125,7 +126,7 @@ class BybitRestClient:
         if trigger_price: params["triggerPrice"] = trigger_price
         if trigger_direction is not None: params["triggerDirection"] = str(trigger_direction)
         if reduce_only is not None: params["reduceOnly"] = str(reduce_only).lower()
-        if extra_params: params.update(extra_params)   # ✅ orderLinkId и прочее
+        if extra_params: params.update(extra_params)
 
         return await self._request("POST", "/v5/order/create", params, signed=True)
 
@@ -177,6 +178,84 @@ class BybitRestClient:
             params["symbol"] = symbol
         result = await self._request("GET", "/v5/execution/list", params, signed=True)
         return result.get("list", [])
+
+    # ============================================================
+    # v3.13: Синхронизация P&L паспорта с биржей
+    # ============================================================
+    async def find_closed_pnl_for_passport(self, passport) -> Optional[Dict[str, float]]:
+        """
+        Ищет записи закрытого P&L для паспорта по символу и временному диапазону.
+        Агрегирует partial fills (TP1 + TP2 + dust) в один результат.
+        
+        Возвращает: {"pnl": float, "commission": float, "records_count": int} или None
+        """
+        import logging
+        logger = logging.getLogger("plato.bybit_rest")
+        
+        try:
+            # Временной диапазон: от создания паспорта до сейчас + буфер 5 минут
+            start_ms = int(passport.created_at.timestamp() * 1000)
+            end_ms = int(time.time() * 1000) + 300000  # +5 минут буфер
+            
+            # Тянем closed-pnl по символу
+            params = {
+                "category": "linear",
+                "symbol": passport.symbol,
+                "startTime": str(start_ms),
+                "endTime": str(end_ms),
+                "limit": "50"
+            }
+            
+            result = await self._request("GET", "/v5/position/closed-pnl", params, signed=True)
+            records = result.get("list", [])
+            
+            if not records:
+                logger.debug(f"📊 [{passport.symbol}] Нет записей closed-pnl для паспорта {passport.passport_id}")
+                return None
+            
+            # Агрегируем все записи по этому символу за период
+            total_pnl = 0.0
+            total_commission = 0.0
+            matched_records = 0
+            
+            for record in records:
+                # Проверяем, что запись в нашем временном диапазоне
+                closed_time_ms = int(record.get("closedTime", 0))
+                if closed_time_ms < start_ms or closed_time_ms > end_ms:
+                    continue
+                
+                # Проверяем сторону (опционально, для точности)
+                record_side = record.get("side", "")
+                if record_side and record_side != passport.side:
+                    continue
+                
+                # Суммируем P&L и комиссию
+                pnl = float(record.get("closedPnl", 0))
+                fee = float(record.get("execFee", 0))
+                
+                total_pnl += pnl
+                total_commission += fee
+                matched_records += 1
+                
+                logger.debug(f"📊 [{passport.symbol}] Record: closedPnl={pnl:.4f}, execFee={fee:.4f}, time={closed_time_ms}")
+            
+            if matched_records == 0:
+                logger.debug(f"📊 [{passport.symbol}] Нет совпадающих записей для паспорта {passport.passport_id}")
+                return None
+            
+            logger.info(f"📊 [{passport.symbol}] Passport {passport.passport_id}: биржевой P&L={total_pnl:.4f}, комиссия={total_commission:.4f} ({matched_records} записей)")
+            
+            return {
+                "pnl": total_pnl,
+                "commission": total_commission,
+                "records_count": matched_records
+            }
+            
+        except Exception as e:
+            import logging
+            logger = logging.getLogger("plato.bybit_rest")
+            logger.error(f"❌ [{passport.symbol}] Ошибка поиска closed-pnl для паспорта {passport.passport_id}: {e}")
+            return None
 
     async def start_periodic_sync(self, interval_sec: int = 60):
         """Фоновая задача: обновляет time_offset каждые 5 минут."""
