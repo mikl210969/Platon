@@ -108,7 +108,7 @@ trading:
         min_sl_distance_ticks: 10      # v3.12: мин. расстояние до SL в тиках (защита от шума)
         min_tp1_distance_ticks: 5      # v3.12: мин. расстояние до TP1 в тиках (защита от комиссий)
         wall_broken_atr_mult: 0.1
-        min_bounce_to_return_ratio: 0.5
+        min_bounce_to_return_ratio: 0.0
         return_filter_enabled: true
         min_zone_volume: 50.0
         min_dar_ratio: 3.0
@@ -137,38 +137,38 @@ instruments:
     enabled: true
     min_wall_value_usd: 30000
     min_cluster_volume_usd: 15000
-    min_departure_atr_mult: 1.8      # Средняя ликвидность
+    min_departure_atr_mult: 1.8
   BTCUSDT:
     enabled: true
     min_wall_value_usd: 30000
     min_cluster_volume_usd: 3000
-    min_departure_atr_mult: 2.0      # Высокая ликвидность
+    min_departure_atr_mult: 2.0
   XRPUSDT:
     enabled: true
     min_wall_value_usd: 10000
     min_cluster_volume_usd: 5000
-    min_departure_atr_mult: 1.5      # Низкая ликвидность
+    min_departure_atr_mult: 1.5
   BNBUSDT:
     enabled: true
     min_wall_value_usd: 3000
     min_cluster_volume_usd: 50
-    min_departure_atr_mult: 1.8      # Средняя ликвидность
+    min_departure_atr_mult: 1.8
   AVAXUSDT:
     enabled: true
     min_wall_value_usd: 1500
     min_cluster_volume_usd: 800
-    min_departure_atr_mult: 1.5      # Низкая ликвидность
+    min_departure_atr_mult: 1.5
   ETHUSDT:
     enabled: true
     min_wall_value_usd: 25000
     min_cluster_volume_usd: 12000
-    min_departure_atr_mult: 2.0      # Высокая ликвидность
+    min_departure_atr_mult: 2.0
   LINKUSDT:
-    enabled: true
+    enabled: false              # ← отключено (3 SL подряд, -36.16 USDT)
     min_wall_value_usd: 1500
     min_cluster_volume_usd: 800
-    min_departure_atr_mult: 1.5      # Низкая ликвидность
-
+    min_departure_atr_mult: 1.5
+    
 self_test:
   enabled: false
   interval_seconds: 120
