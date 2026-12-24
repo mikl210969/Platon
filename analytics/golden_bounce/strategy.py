@@ -653,7 +653,7 @@ class GoldenBounceStrategy:
                         zone.return_phase = 2
                         logger.info(f"✅ [{self.symbol}] Фаза 1 пройдена: DAR={dar:.2f}, переходим к Фазе 2")
 
-                    phase2_width = max(current_atr * 0.1, tick_size * 3)
+                    phase2_width = max(current_atr * 0.25, tick_size * 5)  # v3.15: было 0.1 ATR / 3 тика
                     in_phase2 = (hp - phase2_width) <= current_price <= (hp + phase2_width)
 
                     if not in_phase2:
