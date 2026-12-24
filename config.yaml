@@ -114,6 +114,8 @@ trading:
         min_dar_ratio: 1.5             # v3.14: снижено с 3.0 (используем max с фазой 1)
         rearm_enabled: true
         max_trades_per_zone: 2
+        impact_wick_atr_mult: 0.5              # v4.0: минимальный фитиль свечи удара
+        wall_confirmation_window_atr_mult: 0.1 # v4.0: окно стакана для подтверждения        
 
       wall_persistence:
         min_consecutive_ticks: 2
