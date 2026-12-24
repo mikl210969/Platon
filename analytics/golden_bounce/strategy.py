@@ -1231,59 +1231,33 @@ class GoldenBounceStrategy:
         side = event.get("side")
         symbol = event.get("symbol", self.symbol)
 
-        if price is None or side is None: return
+        if price is None or side is None:
+            return
+        
         logger.info(f"🧱 [{symbol}] WALL EVENT: {evt_type} @ {price} ({side})")
 
+        # v4.0: отключено создание зон через WALL_CONFIRMED
+        # Теперь зоны создаются только через _check_impact_candle_and_create_zone
+        # (свеча удара + подтверждение стаканом)
         if evt_type == "WALL_CONFIRMED":
-            now = datetime.now(timezone.utc)
-            price_f = float(price)
-            
-            instr_cfg = self.config.get("instruments", {}).get(symbol, {}) if isinstance(self.config, dict) else getattr(self.config, 'get', lambda k, d: {})("instruments", {}).get(symbol, {})
-            base_wall_usd = instr_cfg.get("min_wall_value_usd", 50000) if instr_cfg else 50000
-            session_mult = self._get_session_multipliers()
-            k_wall = session_mult.get("k_wall", 2.0)
-            min_wall_usd = base_wall_usd / k_wall
-            
-            peak_vol = float(event.get("peak_volume", 0))
-            wall_value_usd = price_f * peak_vol
-            
-            if wall_value_usd < min_wall_usd:
-                self._log_autopsy("ZONE_REJECTED", {"price": price_f, "reason": "wall_value_too_low"})
-                return
+            logger.info(f"⚠️ [{symbol}] WALL_CONFIRMED пропущен — v4.0 использует только impact candle")
+            return
 
-            atr = self._get_current_atr()
-            if self._market_is_dead(now, atr, price_f):
-                self._log_autopsy("ZONE_REJECTED", {"price": price_f, "reason": "dead_market"})
-                return
-
-            radius = max(self.zone_dedup_min_pct * price_f, self.zone_dedup_atr_mult * atr)
-            near = self._find_near_zone(price_f, radius)
-            if near is not None:
-                near.peak_volume = max(near.peak_volume, peak_vol)
-                self._log_autopsy("ZONE_REJECTED", {"price": price_f, "reason": "dedup"})
-                return
-
-            zone = GBZone(symbol=symbol, price=price_f, side=str(side), created_at=now, atr_at_creation=atr, peak_volume=peak_vol, score_multiplier=1.0)
-            zone.bar_history = self.bar_history
-            zone.departure_threshold = zone.calculate_departure_threshold(self.atr_multiplier)
-            self.active_zones.append(zone)
-
-            self._zone_creations.append(now)
-            self._zone_creations = [t for t in self._zone_creations if (now - t).total_seconds() < 3600]
-            
-            logger.info(f"✅ [{symbol}] ZONE CREATED: {zone.id} ({zone.trade_side}) @ {price} | Peak Vol: {zone.peak_volume:.0f} | ATR: {atr:.3f}")
-            self._log_autopsy("ZONE_CREATED", {"zone_id": zone.id, "price": price_f, "volume": zone.peak_volume, "side": zone.trade_side, "atr": atr})
-            self._save_active_zones()
-
-        elif evt_type == "WALL_PARTIALLY_FILLED":
+        # Остальные события работают с существующими зонами (созданными через impact candle)
+        if evt_type == "WALL_PARTIALLY_FILLED":
             for z in self.active_zones:
                 if z.price == price and z.side == side and z.status != ZoneStatus.INVALIDATED:
-                    z.wall_status = "PARTIALLY_FILLED"; break
+                    z.wall_status = "PARTIALLY_FILLED"
+                    break
         elif evt_type == "WALL_GONE_PULL_EXCEEDED":
             for z in self.active_zones:
                 if z.price == price and z.side == side:
-                    z.wall_status = "GONE"; await self._invalidate_zone(z, "WALL_GONE"); break
+                    z.wall_status = "GONE"
+                    await self._invalidate_zone(z, "WALL_GONE")
+                    break
         elif evt_type == "WALL_CONSUMED":
             for z in self.active_zones:
                 if z.price == price and z.side == side:
-                    z.wall_status = "CONSUMED"; await self._invalidate_zone(z, "WALL_CONSUMED"); break
+                    z.wall_status = "CONSUMED"
+                    await self._invalidate_zone(z, "WALL_CONSUMED")
+                    break
