@@ -1,7 +1,7 @@
 """
 GB Zone — торговая зона стратегии Golden Bounce.
 Логика: ОТСКАК от стены (не пробой). Версия: Кумулятивная дельта + 48ч TTL.
-v4.0 (Шаг 1): свеча удара как источник уровня, знаковые дельты, подтверждение стаканом.
+v4.1: awaiting_confirmation (3 свечи) + буфер SL 0.3 ATR ниже swing.
 """
 
 import math
@@ -55,8 +55,8 @@ class GBZone:
     delta_bounce_snapshot: float = 0.0
     
     # v4.0: знаковые дельты для различения sweep vs пробой
-    delta_bounce_signed: float = 0.0   # дельта в фазе отскока (с учётом знака)
-    delta_return_signed: float = 0.0   # дельта в фазе возврата (с учётом знака)
+    delta_bounce_signed: float = 0.0
+    delta_return_signed: float = 0.0
     
     wall_touch_time: Optional[datetime] = None
     corridor_entry_time: Optional[datetime] = None
@@ -89,6 +89,11 @@ class GBZone:
 
     dar_at_phase1: float = 0.0
 
+    # v4.1: подтверждение уровня свечи удара (3 свечи без пробоя)
+    awaiting_confirmation: bool = True
+    confirmation_bars: int = 0
+    last_confirmation_bar_time: Optional[str] = None
+
     @property
     def trade_side(self) -> str:
         return "LONG" if self.side == "bid" else "SHORT"
@@ -102,14 +107,6 @@ class GBZone:
     # v4.0: Проверка свечи удара (impact candle)
     # =================================================================
     def is_impact_candle(self, bar: Dict, atr: float, wick_atr_mult: float = 0.5) -> bool:
-        """
-        Проверяет, является ли свеча свечой удара (прокол уровня с отбоем).
-        
-        Для SHORT (side='ask'): длинный верхний фитиль + медвежье/дожи закрытие
-        Для LONG  (side='bid'): длинный нижний фитиль + бычье/дожи закрытие
-        
-        Возвращает True если свеча — кандидат на уровень стены.
-        """
         if atr <= 0:
             return False
         
@@ -124,44 +121,71 @@ class GBZone:
         min_wick = atr * wick_atr_mult
         
         if self.side == "ask":
-            # SHORT: ищем верхний фитиль (цена ходила вверх и вернулась)
             body_top = max(open_p, close)
             upper_wick = high - body_top
-            
             if upper_wick < min_wick:
                 return False
-            
-            # Свеча должна быть медвежьей или дожи (покупатели не удержали)
             is_bearish = close <= open_p
             is_doji = abs(close - open_p) < (high - low) * 0.1
-            
             return is_bearish or is_doji
         else:
-            # LONG: ищем нижний фитиль (цена ходила вниз и вернулась)
             body_bottom = min(open_p, close)
             lower_wick = body_bottom - low
-            
             if lower_wick < min_wick:
                 return False
-            
-            # Свеча должна быть бычьей или дожи (продавцы не удержали)
             is_bullish = close >= open_p
             is_doji = abs(close - open_p) < (high - low) * 0.1
-            
             return is_bullish or is_doji
 
     def get_impact_level(self, bar: Dict) -> float:
-        """
-        Возвращает уровень удара (high для SHORT, low для LONG).
-        Используется как zone.price при создании зоны.
-        """
         if self.side == "ask":
             return float(bar.get("high", self.price))
         else:
             return float(bar.get("low", self.price))
 
     # =================================================================
-    # Остальные методы без изменений
+    # v4.1: Подтверждение уровня свечи удара (3 свечи без пробоя)
+    # =================================================================
+    def check_confirmation(self, bar: Dict, atr: float) -> str:
+        """
+        Проверяет подтверждение уровня свечи удара.
+        Returns: 'confirmed', 'sweep', 'breakout', 'waiting'
+        """
+        # v4.1: проверяем, что свеча новая по time (timestamp закрытия)
+        bar_time = bar.get("time")
+        if bar_time and bar_time == self.last_confirmation_bar_time:
+            return "waiting"  # Время не изменилось — свеча та же
+        
+        if self.side == "ask":  # SHORT
+            if bar["close"] > self.price:
+                self.last_confirmation_bar_time = bar_time
+                return "breakout"
+            elif bar["high"] > self.price:
+                self.last_confirmation_bar_time = bar_time
+                return "sweep"
+            else:
+                self.confirmation_bars += 1
+                self.last_confirmation_bar_time = bar_time
+                if self.confirmation_bars >= 3:
+                    self.awaiting_confirmation = False
+                    return "confirmed"
+        else:  # LONG
+            if bar["close"] < self.price:
+                self.last_confirmation_bar_time = bar_time
+                return "breakout"
+            elif bar["low"] < self.price:
+                self.last_confirmation_bar_time = bar_time
+                return "sweep"
+            else:
+                self.confirmation_bars += 1
+                self.last_confirmation_bar_time = bar_time
+                if self.confirmation_bars >= 3:
+                    self.awaiting_confirmation = False
+                    return "confirmed"
+        return "waiting"
+
+    # =================================================================
+    # Остальные методы
     # =================================================================
     def find_swing(self, n: int = 5, window: int = 48, lng: bool = True) -> Optional[float]:
         if len(self.bar_history) < 2 * n + 1:
@@ -392,8 +416,8 @@ class GBZone:
         self.high_price = None
         self.delta_pullback = 0.0
         self.delta_bounce_snapshot = self.cumulative_delta
-        self.delta_bounce_signed = 0.0   # v4.0: сброс знаковой дельты
-        self.delta_return_signed = 0.0   # v4.0: сброс знаковой дельты
+        self.delta_bounce_signed = 0.0
+        self.delta_return_signed = 0.0
         self.wall_touch_time = None
         self.corridor_entry_time = None
         self.orderbook_snapshot = None
@@ -403,6 +427,10 @@ class GBZone:
         self.final_extreme_price = None
         self.order_placed = False
         self.dar_at_phase1 = 0.0
+        # v4.1: сброс подтверждения
+        self.awaiting_confirmation = True
+        self.confirmation_bars = 0
+        self.last_confirmation_bar_time = None
 
     def find_cluster_boundary(self, tick_size: float, cfg: Optional[dict] = None,
                               start_price: Optional[float] = None,
@@ -756,11 +784,14 @@ class GBZone:
     def _calculate_sl_tp_swing(self, current_entry_price: float, cfg: dict, atr: float,
                             tick_size: float = 0.01) -> Optional[dict]:
         lng = self.side == "bid"
-        n = cfg.get("swing_n", 5)
+        n = cfg.get("swing_n", 3)
         window = cfg.get("swing_window", 48)
         sl_buffer_atr_mult = cfg.get("sl_buffer_atr_mult", 0.5)
         tp1_mult = cfg.get("tp1_mult", 1.0)
         tp2_mult = cfg.get("tp2_mult", 2.0)
+        
+        # v4.1: дополнительный буфер для защиты от выбивания на swing low
+        additional_buffer_atr = 0.3
 
         swing = self.find_swing(n, window, lng)
         if swing is None:
@@ -774,7 +805,7 @@ class GBZone:
             )
 
         if lng:
-            sl = swing - sl_buffer_atr_mult * atr
+            sl = swing - (sl_buffer_atr_mult + additional_buffer_atr) * atr
             if sl >= current_entry_price:
                 logger.warning(f"⚠️ [{self.symbol}] Swing SL >= entry for LONG, invalid")
                 return None
@@ -782,7 +813,7 @@ class GBZone:
             tp1 = current_entry_price + sl_distance * tp1_mult
             tp2 = current_entry_price + sl_distance * tp2_mult
         else:
-            sl = swing + sl_buffer_atr_mult * atr
+            sl = swing + (sl_buffer_atr_mult + additional_buffer_atr) * atr
             if sl <= current_entry_price:
                 logger.warning(f"⚠️ [{self.symbol}] Swing SL <= entry for SHORT, invalid")
                 return None
@@ -790,7 +821,8 @@ class GBZone:
             tp1 = current_entry_price - sl_distance * tp1_mult
             tp2 = current_entry_price - sl_distance * tp2_mult
 
-        logger.info(f"🎯 [{self.symbol}] SWING SL: swing={swing:.4f}, SL={sl:.4f}, TP1={tp1:.4f}, TP2={tp2:.4f}")
+        logger.info(f"🎯 [{self.symbol}] SWING SL: swing={swing:.4f}, SL={sl:.4f}, TP1={tp1:.4f}, TP2={tp2:.4f} "
+                    f"(buffer={(sl_buffer_atr_mult + additional_buffer_atr):.2f} ATR)")
 
         departure_abs = abs(self.price - (self.extreme_price or self.price))
 
@@ -866,20 +898,12 @@ class GBZone:
     @staticmethod
     def check_delta_signs(trade_side: str, delta_bounce_signed: float, 
                           delta_return_signed: float) -> tuple:
-        """
-        Проверяет, соответствуют ли знаки дельт ожидаемым для стороны.
-        
-        Для SHORT: отскок вниз (delta_bounce < 0), возврат вверх (delta_return > 0)
-        Для LONG:  отскок вверх (delta_bounce > 0), возврат вниз (delta_return < 0)
-        
-        Returns: (passed: bool, reason: str)
-        """
         if trade_side == "SHORT":
             if delta_bounce_signed >= 0:
                 return False, f"wrong_bounce_sign_short (delta={delta_bounce_signed:+.2f} >= 0)"
             if delta_return_signed <= 0:
                 return False, f"wrong_return_sign_short (delta={delta_return_signed:+.2f} <= 0)"
-        else:  # LONG
+        else:
             if delta_bounce_signed <= 0:
                 return False, f"wrong_bounce_sign_long (delta={delta_bounce_signed:+.2f} <= 0)"
             if delta_return_signed >= 0:
@@ -907,8 +931,8 @@ class GBZone:
             "delta_short": round(self.delta_short, 2),
             "cumulative_delta": round(self.cumulative_delta, 2),
             "delta_bounce_snapshot": round(self.delta_bounce_snapshot, 2),
-            "delta_bounce_signed": round(self.delta_bounce_signed, 2),   # v4.0
-            "delta_return_signed": round(self.delta_return_signed, 2),   # v4.0
+            "delta_bounce_signed": round(self.delta_bounce_signed, 2),
+            "delta_return_signed": round(self.delta_return_signed, 2),
             "absorption_score": round(self.absorption_score, 2),
             "fill_refills": self.fill_refills,
             "pull_cycles": self.pull_cycles,
@@ -931,6 +955,10 @@ class GBZone:
             "final_extreme_price": self.final_extreme_price,
             "order_placed": self.order_placed,
             "dar_at_phase1": round(self.dar_at_phase1, 2),
+            # v4.1: подтверждение уровня
+            "awaiting_confirmation": self.awaiting_confirmation,
+            "confirmation_bars": self.confirmation_bars,
+            "last_confirmation_bar_time": self.last_confirmation_bar_time,
         }
 
     @classmethod
@@ -976,8 +1004,8 @@ class GBZone:
             absorption_score=data.get("absorption_score", 0.0),
             cumulative_delta=data.get("cumulative_delta", 0.0),
             delta_bounce_snapshot=data.get("delta_bounce_snapshot", 0.0),
-            delta_bounce_signed=data.get("delta_bounce_signed", 0.0),     # v4.0
-            delta_return_signed=data.get("delta_return_signed", 0.0),     # v4.0
+            delta_bounce_signed=data.get("delta_bounce_signed", 0.0),
+            delta_return_signed=data.get("delta_return_signed", 0.0),
             wall_touch_time=parse_dt(data.get("wall_touch_time")),
             corridor_entry_time=parse_dt(data.get("corridor_entry_time")),
             return_phase=data.get("return_phase", 1),
@@ -998,5 +1026,9 @@ class GBZone:
             final_extreme_price=data.get("final_extreme_price"),
             order_placed=data.get("order_placed", False),
             dar_at_phase1=data.get("dar_at_phase1", 0.0),
+            # v4.1: подтверждение уровня
+            awaiting_confirmation=data.get("awaiting_confirmation", True),
+            confirmation_bars=data.get("confirmation_bars", 0),
+            last_confirmation_bar_time=data.get("last_confirmation_bar_time"),
         )
         return zone

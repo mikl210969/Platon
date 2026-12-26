@@ -1,6 +1,6 @@
 # Конфигурация платформы PLATO V22
-# Версия: Golden Bounce & Retest (v3.9 - min_return_bars + instrument-specific departure)
-# Обновлено: min_return_bars=4, min_departure_atr_mult по группам ликвидности
+# Версия: Golden Bounce v4.0 (свеча удара + знаковые дельты)
+# Обновлено: 2026-12-24
 
 bybit:
   use_testnet: false
@@ -11,7 +11,8 @@ trading:
     positive_ev:
       safety_margin: 1.2
 
-  symbols: ["SOLUSDT", "BTCUSDT", "AVAXUSDT", "BNBUSDT", "XRPUSDT", "ETHUSDT", "LINKUSDT"]
+  # v4.0: LINKUSDT убран (отключён в instruments)
+  symbols: ["SOLUSDT", "BTCUSDT", "AVAXUSDT", "BNBUSDT", "XRPUSDT", "ETHUSDT"]
   category: "linear"
   exit_logic: "structure"
   
@@ -104,14 +105,14 @@ trading:
         max_zones_per_hour: 60
         entry_order_ttl_sec: 300
         min_departure_atr_mult: 0.8
-        min_return_bars: 1             # v3.11: защита от мусора (не фильтр агрессии)
-        min_sl_distance_ticks: 10      # v3.12: мин. расстояние до SL в тиках (защита от шума)
-        min_tp1_distance_ticks: 5      # v3.12: мин. расстояние до TP1 в тиках (защита от комиссий)
+        min_return_bars: 1
+        min_sl_distance_ticks: 10
+        min_tp1_distance_ticks: 5
         wall_broken_atr_mult: 0.1
         min_bounce_to_return_ratio: 0.0
         return_filter_enabled: true
         min_zone_volume: 50.0
-        min_dar_ratio: 1.5             # v3.14: снижено с 3.0 (используем max с фазой 1)
+        min_dar_ratio: 1.5
         rearm_enabled: true
         max_trades_per_zone: 2
         impact_wick_atr_mult: 0.5              # v4.0: минимальный фитиль свечи удара
@@ -166,7 +167,7 @@ instruments:
     min_cluster_volume_usd: 12000
     min_departure_atr_mult: 2.0
   LINKUSDT:
-    enabled: false              # ← отключено (3 SL подряд, -36.16 USDT)
+    enabled: false              # отключено (3 SL подряд, -36.16 USDT)
     min_wall_value_usd: 1500
     min_cluster_volume_usd: 800
     min_departure_atr_mult: 1.5
