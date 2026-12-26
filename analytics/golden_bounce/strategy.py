@@ -1229,17 +1229,6 @@ class GoldenBounceStrategy:
                 self._log_autopsy("SIGNAL_REJECTED", {"zone_id": zone.id, "reason": "positive_ev_failed"})
                 return
 
-            early_be_fraction = self.swing_sl_cfg.get("early_be_fraction", 0.5)
-            tp1_distance = abs(tp1_price - entry_price)
-            be_offset = tp1_distance * early_be_fraction
-
-            min_be_offset = (est_commission * 1.2) / size if size > 0 else 0
-            if be_offset < min_be_offset:
-                be_offset = min_be_offset
-
-            be_price = entry_price + be_offset if zone.trade_side == "LONG" else entry_price - be_offset
-            logger.info(f"🛡️ [{self.symbol}] early_BE: {be_price:.4f} (offset={be_offset:.4f})")
-
             rr_tp1 = abs(tp1_price - entry_price) / sl_dist if sl_dist > 0 else 0.0
             rr_tp2 = abs(tp2_price - entry_price) / sl_dist if sl_dist > 0 else 0.0
 
@@ -1247,7 +1236,7 @@ class GoldenBounceStrategy:
                 signal_id=zone.id, strategy="GoldenBounce", signal_source=SignalSource.TEST,
                 symbol=self.symbol, side=zone.trade_side, entry_price=entry_price,
                 sl_price=sl_price, tp1_price=tp1_price, tp2_price=tp2_price,
-                be_price=be_price, planned_size=size, position_size=size,
+                be_price=None, planned_size=size, position_size=size,
                 target_risk_usdt=risk_usd, status="IDLE",
                 rr_tp1=round(rr_tp1, 2), rr_tp2=round(rr_tp2, 2),
                 zone_price=zone.price, zone_side=zone.side, zone_volume=zone.peak_volume,

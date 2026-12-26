@@ -362,60 +362,6 @@ class OrderManager:
             logger.error(f"❌ [{passport.passport_id}] Ошибка защитных ордеров: {e}")
             return False
 
-    async def move_sl_to_breakeven(self, passport: TradePassport, new_sl_price: str) -> bool:
-        try:
-            current_sl = next((o for o in passport.orders if o.get("type") == "STOP_SL" and o.get("status") in ("New", "Untriggered", "Active")), None)
-            
-            if current_sl:
-                await self.rest.cancel_order(self.category, passport.symbol, current_sl["order_id"])
-                current_sl["status"] = "Cancelled"
-                passport.add_event("ACTION: SL_CANCELLED", f"Старый SL {current_sl['order_id']} отменен")
-                logger.info(f"🔄 [{passport.passport_id}] Старый SL отменен")
-
-            filled_tp_qty = sum(
-                o.get("qty", 0) for o in passport.orders 
-                if o.get("type") in ("LIMIT_TP1", "LIMIT_TP2") and o.get("status") == "Filled"
-            )
-            remaining_qty = float(passport.position_size) - filled_tp_qty
-            
-            safe_remaining_qty = self._round_down_qty(remaining_qty, passport.symbol)
-
-            if safe_remaining_qty <= 0:
-                logger.warning(f"⚠️ [{passport.passport_id}] Нет остатка позиции ({safe_remaining_qty}) для переноса SL")
-                return False
-
-            if passport.be_price is None and float(new_sl_price) == passport.entry_price:
-                passport.add_event("WARNING: BE_SKIPPED", f"BE отключен стратегией (be_price=null). Оставляем структурный SL.")
-                logger.warning(f"️ [{passport.passport_id}] BE пропущен: be_price=null. Структурный SL сохранен.")
-                return False
-
-            trigger_dir = 2 if passport.side == "LONG" else 1
-            
-            res = await self.rest.place_order(
-                category=self.category, symbol=passport.symbol, 
-                side="Sell" if passport.side == "LONG" else "Buy",
-                qty=self._format_qty(safe_remaining_qty, passport.symbol),
-                price="", order_type="Market", 
-                trigger_price=new_sl_price, trigger_direction=trigger_dir,
-                reduce_only=True
-            )
-            
-            new_sl_id = res.get("orderId")
-            if new_sl_id:
-                passport.add_order_record(new_sl_id, "STOP_SL_BE", "New", float(new_sl_price), float(safe_remaining_qty))
-                passport.add_event("SUCCESS: SL_MOVED_TO_BE", f"Новый SL выставлен по {new_sl_price} на остаток {safe_remaining_qty}")
-                logger.info(f"✅ [{passport.passport_id}] SL перенесен в BE ({new_sl_price}) на остаток {safe_remaining_qty}.")
-                return True
-            else:
-                passport.add_event("ERROR: NO_NEW_SL_ID", "Биржа не вернула orderId для нового SL")
-                logger.error(f"❌ [{passport.passport_id}] Биржа не вернула orderId для нового SL")
-                return False
-            
-        except Exception as e:
-            passport.add_event("ERROR: MOVE_SL_FAILED", str(e))
-            logger.error(f"❌ [{passport.passport_id}] Ошибка переноса SL: {e}")
-            return False
-
     async def cancel_all_protective_orders(self, passport: TradePassport) -> bool:
         cancelled_count = 0
         protective_types = ["LIMIT_TP1", "LIMIT_TP2", "STOP_SL", "STOP_SL_BE"]
