@@ -362,44 +362,30 @@ class WallPersistenceTracker:
     def confirm_wall_at_level(self, price: float, snapshot: Dict[str, Any], 
                               atr: float, window_atr_mult: float = 0.1, 
                               min_volume_usd: float = 1500.0,
-                              side: str = "ask") -> bool:
+                              side: str = "ask") -> tuple:
         """
-        Проверяет, есть ли в стакане объём >= min_volume_usd в окне ±window_atr_mult*ATR вокруг уровня.
-        
-        Args:
-            price: уровень для проверки (high свечи для SHORT, low для LONG)
-            snapshot: актуальный снапшот стакана (формат _latest_ob_snapshot)
-            atr: текущий ATR
-            window_atr_mult: множитель ATR для окна (0.1 = ±10% ATR)
-            min_volume_usd: минимальный объём в долларах
-            side: сторона стакана ('ask' для SHORT, 'bid' для LONG)
-        
-        Returns:
-            True если объём в окне >= min_volume_usd
+        Returns: (confirmed: bool, volume_usd: float)
         """
         if atr <= 0 or not snapshot:
-            return False
+            return False, 0.0
         
         if not isinstance(snapshot, dict):
-            return False
+            return False, 0.0
         
         data = snapshot.get("data", {})
         if not data:
-            return False
+            return False, 0.0
         
-        # Для SHORT проверяем ask (продавцы), для LONG — bid (покупатели)
         side_key = 'a' if side == "ask" else 'b'
         levels = data.get(side_key, [])
         
         if not levels:
-            return False
+            return False, 0.0
         
-        # Окно вокруг уровня в цене
         window_price = atr * window_atr_mult
         low_bound = price - window_price
         high_bound = price + window_price
         
-        # Суммируем объём в окне
         total_volume = 0.0
         for level in levels:
             if len(level) < 2:
@@ -413,12 +399,11 @@ class WallPersistenceTracker:
         confirmed = total_volume >= min_volume_usd
         
         if confirmed:
-            logger.info(f"✅ Wall confirmed at {price:.4f}: volume=${total_volume:.0f} >= ${min_volume_usd:.0f} "
-                       f"(window=±{window_price:.4f}, side={side_key})")
+            logger.info(f"✅ Wall confirmed at {price:.4f}: volume=${total_volume:.0f} >= ${min_volume_usd:.0f}")
         else:
             logger.debug(f"⚠️ Wall NOT confirmed at {price:.4f}: volume=${total_volume:.0f} < ${min_volume_usd:.0f}")
         
-        return confirmed
+        return confirmed, total_volume
 
     def get_active_walls(self, symbol: Optional[str] = None) -> List[Dict]:
         result = []
